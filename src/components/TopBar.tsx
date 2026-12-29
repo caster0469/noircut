@@ -1,5 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { showToast, useMediaStore } from '../store/mediaStore';
+import { useTimelineStore } from '../store/timelineStore';
+import type { MediaAsset, MediaKind } from '../types/project';
 import { ExportIcon, LogoMark } from './Icons';
 
 interface BinaryStatus {
@@ -12,6 +15,57 @@ interface FfmpegStatus {
   ffmpeg: BinaryStatus;
   ffprobe: BinaryStatus;
 }
+
+interface ExportClipPayload {
+  path: string;
+  startMs: number;
+  durationMs: number;
+  sourceInMs: number;
+  kind: MediaKind;
+  hasAudio: boolean;
+  volume: number;
+  trackOrder: number;
+}
+
+interface ExportResult {
+  outputPath: string;
+  durationMs: number;
+  width: number;
+  height: number;
+  fps: number;
+}
+
+type ExportPhase = 'idle' | 'exporting' | 'done' | 'error';
+
+interface ResolutionPreset {
+  id: string;
+  label: string;
+  width: number;
+  height: number;
+}
+
+const RESOLUTION_PRESETS: ReadonlyArray<ResolutionPreset> = [
+  { id: '1080p', label: '1920 × 1080', width: 1920, height: 1080 },
+  { id: '720p', label: '1280 × 720', width: 1280, height: 720 },
+  { id: '4k', label: '3840 × 2160', width: 3840, height: 2160 },
+  { id: 'vertical', label: '1080 × 1920', width: 1080, height: 1920 },
+];
+
+const FPS_OPTIONS: ReadonlyArray<number> = [24, 30, 60];
+
+const IMAGE_EXTS = new Set([
+  'png',
+  'jpg',
+  'jpeg',
+  'webp',
+  'bmp',
+  'gif',
+  'tif',
+  'tiff',
+  'avif',
+  'heic',
+  'heif',
+]);
 
 interface TopBarProps {
   projectName: string;
@@ -31,9 +85,63 @@ function extractShortVersion(version: string | null): string | null {
   return match ? match[1] : null;
 }
 
+function normalizePathKey(filePath: string): string {
+  return filePath.trim().replace(/\\/g, '/');
+}
+
+function defaultMp4Filename(projectName: string): string {
+  const sanitized = projectName
+    .trim()
+    .replace(/[\\/:*?"<>|]/g, '-')
+    .replace(/\s+/g, '-')
+    .toLowerCase();
+  const base = sanitized || 'export';
+  return base.endsWith('.mp4') ? base : `${base}.mp4`;
+}
+
+function inferKindFromPath(filePath: string, asset?: MediaAsset): MediaKind {
+  if (asset) return asset.kind;
+  const normalized = normalizePathKey(filePath);
+  const dot = normalized.lastIndexOf('.');
+  const ext = dot >= 0 ? normalized.slice(dot + 1).toLowerCase() : '';
+  return IMAGE_EXTS.has(ext) ? 'image' : 'video';
+}
+
+function formatDurationShort(ms: number): string {
+  const clamped = Math.max(0, Math.round(ms));
+  const totalSec = Math.floor(clamped / 1000);
+  const hours = Math.floor(totalSec / 3600);
+  const minutes = Math.floor((totalSec % 3600) / 60);
+  const seconds = totalSec % 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  if (hours > 0) {
+    return `${pad(hours)}:${pad(minutes)}:${pad(seconds)}`;
+  }
+  return `${pad(minutes)}:${pad(seconds)}`;
+}
+
+function extractErrorText(err: unknown): string {
+  if (typeof err === 'string') return err;
+  if (err instanceof Error) return err.message;
+  return '不明なエラーが発生しました';
+}
+
 export function TopBar({ projectName }: TopBarProps) {
+  const { assets } = useMediaStore();
+  const { tracks } = useTimelineStore();
+
   const [ffmpegStatus, setFfmpegStatus] = useState<FfmpegStatus | null>(null);
   const [checkFailed, setCheckFailed] = useState(false);
+
+  const [exportOpen, setExportOpen] = useState(false);
+  const [outputPath, setOutputPath] = useState(() => defaultMp4Filename(projectName));
+  const [resolutionId, setResolutionId] = useState('1080p');
+  const [fps, setFps] = useState(30);
+  const [dialogHint, setDialogHint] = useState<string | null>(null);
+  const [pickingPath, setPickingPath] = useState(false);
+  const [exportPhase, setExportPhase] = useState<ExportPhase>('idle');
+  const [exportResult, setExportResult] = useState<ExportResult | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -54,6 +162,88 @@ export function TopBar({ projectName }: TopBarProps) {
     };
   }, []);
 
+  useEffect(() => {
+    if (!exportOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && exportPhase !== 'exporting') {
+        e.preventDefault();
+        setExportOpen(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [exportOpen, exportPhase]);
+
+  const exportPlan = useMemo(() => {
+    const assetByPath = new Map<string, MediaAsset>();
+    for (const asset of assets) {
+      assetByPath.set(normalizePathKey(asset.path), asset);
+    }
+
+    const videoClips: ExportClipPayload[] = [];
+    const audioClips: ExportClipPayload[] = [];
+    let durationMs = 0;
+
+    for (const track of tracks) {
+      for (const clip of track.clips) {
+        if (!clip.sourcePath || clip.durationMs <= 0) continue;
+        const asset = assetByPath.get(normalizePathKey(clip.sourcePath));
+        const endMs = clip.startMs + clip.durationMs;
+
+        if (track.kind === 'video') {
+          const mediaKind = inferKindFromPath(clip.sourcePath, asset);
+          if (!track.hidden) {
+            videoClips.push({
+              path: clip.sourcePath,
+              startMs: Math.round(clip.startMs),
+              durationMs: Math.round(clip.durationMs),
+              sourceInMs: Math.max(0, Math.round(clip.sourceInMs ?? 0)),
+              kind: mediaKind === 'image' ? 'image' : 'video',
+              hasAudio: false,
+              volume: 1,
+              trackOrder: track.order,
+            });
+            if (endMs > durationMs) durationMs = endMs;
+          }
+          if (
+            mediaKind === 'video' &&
+            !track.muted &&
+            !clip.muted &&
+            Boolean(asset?.hasAudio)
+          ) {
+            audioClips.push({
+              path: clip.sourcePath,
+              startMs: Math.round(clip.startMs),
+              durationMs: Math.round(clip.durationMs),
+              sourceInMs: Math.max(0, Math.round(clip.sourceInMs ?? 0)),
+              kind: 'video',
+              hasAudio: true,
+              volume: clip.volume ?? 1,
+              trackOrder: track.order,
+            });
+            if (endMs > durationMs) durationMs = endMs;
+          }
+        } else if (track.kind === 'audio' || track.kind === 'bgm') {
+          if (track.muted || clip.muted) continue;
+          audioClips.push({
+            path: clip.sourcePath,
+            startMs: Math.round(clip.startMs),
+            durationMs: Math.round(clip.durationMs),
+            sourceInMs: Math.max(0, Math.round(clip.sourceInMs ?? 0)),
+            kind: 'audio',
+            hasAudio: true,
+            volume: clip.volume ?? 1,
+            trackOrder: track.order,
+          });
+          if (endMs > durationMs) durationMs = endMs;
+        }
+      }
+    }
+
+    return { videoClips, audioClips, durationMs };
+  }, [assets, tracks]);
+
+  const ffmpegReady = ffmpegStatus !== null && ffmpegStatus.ffmpeg.available;
   const allReady =
     ffmpegStatus !== null &&
     ffmpegStatus.ffmpeg.available &&
@@ -81,71 +271,572 @@ export function TopBar({ projectName }: TopBarProps) {
     }
   }
 
+  const selectedResolution =
+    RESOLUTION_PRESETS.find((r) => r.id === resolutionId) ?? RESOLUTION_PRESETS[0];
+
+  const hasExportableClips =
+    exportPlan.videoClips.length > 0 || exportPlan.audioClips.length > 0;
+
+  const canStartExport =
+    exportPhase !== 'exporting' &&
+    ffmpegReady &&
+    hasExportableClips &&
+    outputPath.trim().length > 0;
+
+  const handleOpenExport = async () => {
+    setDialogHint(null);
+    if (exportPhase !== 'exporting') {
+      setExportPhase('idle');
+      setExportResult(null);
+      setExportError(null);
+    }
+    setExportOpen(true);
+
+    // Attempt native save dialog on open if user hasn't picked a path yet.
+    const defaultName = defaultMp4Filename(projectName);
+    if (!outputPath.trim() || outputPath === defaultName) {
+      setPickingPath(true);
+      try {
+        const picked = await invoke<string | null>('pick_save_path', {
+          defaultName,
+        });
+        if (picked) {
+          setOutputPath(picked);
+        }
+      } catch {
+        // Fallback silently to manual path input inside the modal.
+      } finally {
+        setPickingPath(false);
+      }
+    }
+  };
+
+  const handleBrowseOutputPath = async () => {
+    setDialogHint(null);
+    setPickingPath(true);
+    try {
+      const picked = await invoke<string | null>('pick_save_path', {
+        defaultName: defaultMp4Filename(projectName),
+      });
+      if (picked) {
+        setOutputPath(picked);
+      }
+    } catch (err) {
+      setDialogHint(extractErrorText(err));
+    } finally {
+      setPickingPath(false);
+    }
+  };
+
+  const handleRunExport = async () => {
+    if (!canStartExport) return;
+    setExportPhase('exporting');
+    setExportResult(null);
+    setExportError(null);
+    setDialogHint(null);
+
+    try {
+      const result = await invoke<ExportResult>('export_mp4', {
+        request: {
+          outputPath: outputPath.trim(),
+          width: selectedResolution.width,
+          height: selectedResolution.height,
+          fps,
+          videoClips: exportPlan.videoClips,
+          audioClips: exportPlan.audioClips,
+        },
+      });
+      setOutputPath(result.outputPath);
+      setExportResult(result);
+      setExportPhase('done');
+      showToast(`MP4書き出し完了: ${result.outputPath}`, 'info');
+    } catch (err) {
+      const msg = extractErrorText(err);
+      setExportError(msg);
+      setExportPhase('error');
+      const firstLine = msg.split('\n')[0] ?? 'MP4書き出しに失敗しました';
+      showToast(firstLine, 'error');
+    }
+  };
+
+  const topbarExportBadge =
+    exportPhase === 'exporting'
+      ? '書き出し中...'
+      : exportPhase === 'done'
+        ? '書き出し完了'
+        : exportPhase === 'error'
+          ? '書き出しエラー'
+          : null;
+
   return (
-    <header className="topbar">
-      <div className="topbar-left">
-        <span className="brand-mark">
-          <LogoMark size={16} />
-        </span>
-        <span className="brand-name">NoirCut</span>
-      </div>
+    <>
+      <header className="topbar">
+        <div className="topbar-left">
+          <span className="brand-mark">
+            <LogoMark size={16} />
+          </span>
+          <span className="brand-name">NoirCut</span>
+        </div>
 
-      <div className="topbar-center" aria-label="Active project">
-        <span className="project-name">{projectName}</span>
-        <span className="project-ext">.noircut.json</span>
-      </div>
+        <div className="topbar-center" aria-label="Active project">
+          <span className="project-name">{projectName}</span>
+          <span className="project-ext">.noircut.json</span>
+        </div>
 
-      <div className="topbar-right">
-        {statusLabel !== null && (
-          <span
-            role="status"
-            title={statusTitle}
-            style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: '6px',
-              height: '24px',
-              maxWidth: '180px',
-              padding: '0 var(--space-2)',
-              border: 'var(--border-subtle)',
-              borderRadius: 'var(--radius-xs)',
-              backgroundColor: 'var(--color-bg)',
-              color: allReady
-                ? 'var(--color-text-secondary)'
-                : 'var(--color-text-muted)',
-              fontFamily: 'var(--font-mono)',
-              fontSize: 'var(--text-xs)',
-              whiteSpace: 'nowrap',
-            }}
-          >
-            <span
-              aria-hidden="true"
+        <div className="topbar-right">
+          {topbarExportBadge !== null && !exportOpen && (
+            <button
+              type="button"
+              onClick={() => setExportOpen(true)}
+              role="status"
               style={{
-                width: '5px',
-                height: '5px',
-                flexShrink: 0,
-                borderRadius: '1px',
-                backgroundColor: allReady
-                  ? 'var(--color-text-secondary)'
-                  : 'transparent',
-                border: allReady ? 'none' : '1px solid var(--color-text-muted)',
-              }}
-            />
-            <span
-              style={{
-                overflow: 'hidden',
-                textOverflow: 'ellipsis',
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '6px',
+                height: '24px',
+                padding: '0 var(--space-2)',
+                border:
+                  exportPhase === 'error'
+                    ? '1px solid var(--color-text-secondary)'
+                    : 'var(--border-subtle)',
+                borderRadius: 'var(--radius-xs)',
+                backgroundColor: 'var(--color-bg)',
+                color:
+                  exportPhase === 'error' || exportPhase === 'exporting'
+                    ? 'var(--color-text-primary)'
+                    : 'var(--color-text-secondary)',
+                fontFamily: 'var(--font-mono)',
+                fontSize: 'var(--text-xs)',
+                whiteSpace: 'nowrap',
+                cursor: 'pointer',
               }}
             >
-              {statusLabel}
+              {topbarExportBadge}
+            </button>
+          )}
+          {statusLabel !== null && (
+            <span
+              role="status"
+              title={statusTitle}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '6px',
+                height: '24px',
+                maxWidth: '180px',
+                padding: '0 var(--space-2)',
+                border: 'var(--border-subtle)',
+                borderRadius: 'var(--radius-xs)',
+                backgroundColor: 'var(--color-bg)',
+                color: allReady
+                  ? 'var(--color-text-secondary)'
+                  : 'var(--color-text-muted)',
+                fontFamily: 'var(--font-mono)',
+                fontSize: 'var(--text-xs)',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              <span
+                aria-hidden="true"
+                style={{
+                  width: '5px',
+                  height: '5px',
+                  flexShrink: 0,
+                  borderRadius: '1px',
+                  backgroundColor: allReady
+                    ? 'var(--color-text-secondary)'
+                    : 'transparent',
+                  border: allReady ? 'none' : '1px solid var(--color-text-muted)',
+                }}
+              />
+              <span
+                style={{
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                }}
+              >
+                {statusLabel}
+              </span>
             </span>
-          </span>
-        )}
-        <button type="button" className="export-button" id="btn-export">
-          <ExportIcon size={13} />
-          <span>Export</span>
-        </button>
-      </div>
-    </header>
+          )}
+          <button
+            type="button"
+            className="export-button"
+            id="btn-export"
+            onClick={() => void handleOpenExport()}
+          >
+            <ExportIcon size={13} />
+            <span>Export</span>
+          </button>
+        </div>
+      </header>
+
+      {exportOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="export-modal-title"
+          onClick={() => {
+            if (exportPhase !== 'exporting') {
+              setExportOpen(false);
+            }
+          }}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 1100,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            backgroundColor: 'rgba(0, 0, 0, 0.72)',
+            padding: 'var(--space-4)',
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              width: '100%',
+              maxWidth: '460px',
+              backgroundColor: 'var(--color-panel)',
+              border: 'var(--border-default)',
+              borderRadius: 'var(--radius-xs)',
+              display: 'flex',
+              flexDirection: 'column',
+              color: 'var(--color-text-primary)',
+            }}
+          >
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                height: '38px',
+                padding: '0 var(--space-3)',
+                borderBottom: 'var(--border-default)',
+              }}
+            >
+              <span
+                id="export-modal-title"
+                style={{
+                  fontSize: 'var(--text-xs)',
+                  fontWeight: 600,
+                  letterSpacing: '0.06em',
+                  textTransform: 'uppercase',
+                  color: 'var(--color-text-secondary)',
+                }}
+              >
+                Export MP4
+              </span>
+              <button
+                type="button"
+                className="icon-button"
+                aria-label="閉じる"
+                disabled={exportPhase === 'exporting'}
+                onClick={() => setExportOpen(false)}
+                style={{ fontSize: '14px', lineHeight: 1 }}
+              >
+                ×
+              </button>
+            </div>
+
+            <div
+              style={{
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 'var(--space-3)',
+                padding: 'var(--space-4)',
+              }}
+            >
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  padding: 'var(--space-2) var(--space-3)',
+                  border: 'var(--border-subtle)',
+                  backgroundColor: 'var(--color-bg)',
+                  fontFamily: 'var(--font-mono)',
+                  fontSize: 'var(--text-xs)',
+                  fontVariantNumeric: 'tabular-nums',
+                  color: 'var(--color-text-secondary)',
+                }}
+              >
+                <span>尺 {formatDurationShort(exportPlan.durationMs)}</span>
+                <span>
+                  V {exportPlan.videoClips.length} / A {exportPlan.audioClips.length}
+                </span>
+                <span>H.264 · AAC</span>
+              </div>
+
+              <label
+                style={{
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '6px',
+                  fontSize: 'var(--text-xs)',
+                  color: 'var(--color-text-secondary)',
+                }}
+              >
+                <span>出力先パス</span>
+                <div style={{ display: 'flex', gap: 'var(--space-2)' }}>
+                  <input
+                    id="export-output-path"
+                    type="text"
+                    value={outputPath}
+                    disabled={exportPhase === 'exporting'}
+                    onChange={(e) => setOutputPath(e.target.value)}
+                    placeholder="output.mp4"
+                    style={{
+                      flex: 1,
+                      minWidth: 0,
+                      height: '30px',
+                      padding: '0 var(--space-2)',
+                      backgroundColor: 'var(--color-bg)',
+                      border: 'var(--border-default)',
+                      borderRadius: 'var(--radius-xs)',
+                      color: 'var(--color-text-primary)',
+                      fontFamily: 'var(--font-mono)',
+                      fontSize: 'var(--text-xs)',
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="ghost-button"
+                    disabled={exportPhase === 'exporting' || pickingPath}
+                    onClick={() => void handleBrowseOutputPath()}
+                    style={{ marginTop: 0, height: '30px', flexShrink: 0 }}
+                  >
+                    {pickingPath ? '...' : '選択'}
+                  </button>
+                </div>
+                {dialogHint && (
+                  <span style={{ color: 'var(--color-text-muted)', lineHeight: 1.4 }}>
+                    {dialogHint}
+                  </span>
+                )}
+              </label>
+
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: '1fr 1fr',
+                  gap: 'var(--space-3)',
+                }}
+              >
+                <label
+                  style={{
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '6px',
+                    fontSize: 'var(--text-xs)',
+                    color: 'var(--color-text-secondary)',
+                  }}
+                >
+                  <span>解像度</span>
+                  <select
+                    id="export-resolution"
+                    value={resolutionId}
+                    disabled={exportPhase === 'exporting'}
+                    onChange={(e) => setResolutionId(e.target.value)}
+                    style={{
+                      height: '30px',
+                      padding: '0 var(--space-2)',
+                      backgroundColor: 'var(--color-bg)',
+                      border: 'var(--border-default)',
+                      borderRadius: 'var(--radius-xs)',
+                      color: 'var(--color-text-primary)',
+                      fontFamily: 'var(--font-mono)',
+                      fontSize: 'var(--text-xs)',
+                    }}
+                  >
+                    {RESOLUTION_PRESETS.map((preset) => (
+                      <option key={preset.id} value={preset.id}>
+                        {preset.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label
+                  style={{
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '6px',
+                    fontSize: 'var(--text-xs)',
+                    color: 'var(--color-text-secondary)',
+                  }}
+                >
+                  <span>フレームレート</span>
+                  <select
+                    id="export-fps"
+                    value={fps}
+                    disabled={exportPhase === 'exporting'}
+                    onChange={(e) => setFps(Number(e.target.value))}
+                    style={{
+                      height: '30px',
+                      padding: '0 var(--space-2)',
+                      backgroundColor: 'var(--color-bg)',
+                      border: 'var(--border-default)',
+                      borderRadius: 'var(--radius-xs)',
+                      color: 'var(--color-text-primary)',
+                      fontFamily: 'var(--font-mono)',
+                      fontSize: 'var(--text-xs)',
+                    }}
+                  >
+                    {FPS_OPTIONS.map((value) => (
+                      <option key={value} value={value}>
+                        {value} fps
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+
+              {!ffmpegReady && (
+                <div
+                  role="status"
+                  style={{
+                    padding: 'var(--space-2) var(--space-3)',
+                    border: 'var(--border-subtle)',
+                    backgroundColor: 'var(--color-bg)',
+                    fontSize: 'var(--text-xs)',
+                    color: 'var(--color-text-muted)',
+                  }}
+                >
+                  FFmpeg が検出されていないため書き出せません
+                </div>
+              )}
+
+              {ffmpegReady && !hasExportableClips && (
+                <div
+                  role="status"
+                  style={{
+                    padding: 'var(--space-2) var(--space-3)',
+                    border: 'var(--border-subtle)',
+                    backgroundColor: 'var(--color-bg)',
+                    fontSize: 'var(--text-xs)',
+                    color: 'var(--color-text-muted)',
+                  }}
+                >
+                  タイムラインに書き出し対象のクリップがありません
+                </div>
+              )}
+
+              {exportPhase === 'exporting' && (
+                <div
+                  role="status"
+                  style={{
+                    padding: 'var(--space-2) var(--space-3)',
+                    border: 'var(--border-default)',
+                    backgroundColor: 'var(--color-bg)',
+                    fontFamily: 'var(--font-mono)',
+                    fontSize: 'var(--text-xs)',
+                    color: 'var(--color-text-primary)',
+                  }}
+                >
+                  書き出し中...
+                </div>
+              )}
+
+              {exportPhase === 'done' && exportResult && (
+                <div
+                  role="status"
+                  style={{
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '4px',
+                    padding: 'var(--space-2) var(--space-3)',
+                    border: 'var(--border-default)',
+                    backgroundColor: 'var(--color-bg)',
+                    fontSize: 'var(--text-xs)',
+                  }}
+                >
+                  <span style={{ color: 'var(--color-text-primary)', fontWeight: 600 }}>
+                    書き出し完了
+                  </span>
+                  <span
+                    style={{
+                      fontFamily: 'var(--font-mono)',
+                      color: 'var(--color-text-secondary)',
+                      wordBreak: 'break-all',
+                    }}
+                  >
+                    {exportResult.outputPath}
+                  </span>
+                </div>
+              )}
+
+              {exportPhase === 'error' && exportError && (
+                <div
+                  role="alert"
+                  style={{
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '6px',
+                    padding: 'var(--space-2) var(--space-3)',
+                    border: '1px solid var(--color-text-secondary)',
+                    backgroundColor: 'var(--color-bg)',
+                    fontSize: 'var(--text-xs)',
+                  }}
+                >
+                  <span style={{ color: 'var(--color-text-primary)', fontWeight: 600 }}>
+                    書き出しエラー
+                  </span>
+                  <pre
+                    style={{
+                      margin: 0,
+                      maxHeight: '140px',
+                      overflow: 'auto',
+                      whiteSpace: 'pre-wrap',
+                      wordBreak: 'break-word',
+                      fontFamily: 'var(--font-mono)',
+                      fontSize: '10px',
+                      lineHeight: 1.45,
+                      color: 'var(--color-text-secondary)',
+                    }}
+                  >
+                    {exportError}
+                  </pre>
+                </div>
+              )}
+            </div>
+
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'flex-end',
+                gap: 'var(--space-2)',
+                padding: 'var(--space-3) var(--space-4)',
+                borderTop: 'var(--border-default)',
+              }}
+            >
+              <button
+                type="button"
+                className="ghost-button"
+                disabled={exportPhase === 'exporting'}
+                onClick={() => setExportOpen(false)}
+                style={{ marginTop: 0 }}
+              >
+                {exportPhase === 'done' ? '閉じる' : 'キャンセル'}
+              </button>
+              <button
+                type="button"
+                className="export-button"
+                id="btn-export-start"
+                disabled={!canStartExport}
+                onClick={() => void handleRunExport()}
+                style={{
+                  opacity: canStartExport ? 1 : 0.45,
+                  cursor: canStartExport ? 'pointer' : 'default',
+                }}
+              >
+                {exportPhase === 'exporting' ? '書き出し中...' : 'MP4 書き出し'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </>
   );
 }
