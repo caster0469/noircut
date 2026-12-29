@@ -40,6 +40,11 @@ export const DEFAULT_TIMELINE_DURATION_MS = 30000;
 export const DEFAULT_FPS = 30;
 export const MIN_PLAYBACK_RATE = 0.25;
 export const MAX_PLAYBACK_RATE = 4;
+export const DEFAULT_PLAYBACK_RATE = 1;
+export const DEFAULT_VOLUME = 1;
+export const DEFAULT_PAN = 0;
+export const DEFAULT_FADE_IN_SEC = 0;
+export const DEFAULT_FADE_OUT_SEC = 0;
 export const DEFAULT_TRANSFORM: Transform = {
   x: 0,
   y: 0,
@@ -733,6 +738,22 @@ export function addMediaAssetToTimeline(
     durationMs,
     sourcePath: asset.path,
     sourceInMs: 0,
+    ...(targetTrack.kind === 'video'
+      ? {
+          transform: { ...DEFAULT_TRANSFORM },
+          playbackRate: DEFAULT_PLAYBACK_RATE,
+        }
+      : {}),
+    ...(targetTrack.kind === 'audio' ||
+    targetTrack.kind === 'bgm' ||
+    (targetTrack.kind === 'video' && asset.kind === 'video' && asset.hasAudio)
+      ? {
+          volume: DEFAULT_VOLUME,
+          pan: DEFAULT_PAN,
+          fadeInSec: DEFAULT_FADE_IN_SEC,
+          fadeOutSec: DEFAULT_FADE_OUT_SEC,
+        }
+      : {}),
   };
 
   const nextTracks = state.tracks.map((track) =>

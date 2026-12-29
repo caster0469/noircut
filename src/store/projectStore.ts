@@ -16,6 +16,11 @@ import {
   subscribeMediaStore,
 } from './mediaStore';
 import {
+  DEFAULT_FADE_IN_SEC,
+  DEFAULT_FADE_OUT_SEC,
+  DEFAULT_PAN,
+  DEFAULT_PLAYBACK_RATE,
+  DEFAULT_VOLUME,
   getTimelineState,
   getTotalClipDurationMs,
   resetTimeline,
@@ -256,12 +261,64 @@ function parseProjectFileData(raw: unknown): ProjectFileData {
           ? (rawClip.kind as TrackKind)
           : trackKind;
 
+      const supportsAudio =
+        clipKind === 'audio' || clipKind === 'bgm' || clipKind === 'video';
+      const normalizedPlaybackRate =
+        typeof rawClip.playbackRate === 'number' &&
+        Number.isFinite(rawClip.playbackRate) &&
+        rawClip.playbackRate > 0
+          ? rawClip.playbackRate
+          : clipKind === 'video'
+            ? DEFAULT_PLAYBACK_RATE
+            : undefined;
+      const normalizedVolume =
+        typeof rawClip.volume === 'number' &&
+        Number.isFinite(rawClip.volume) &&
+        rawClip.volume >= 0
+          ? rawClip.volume
+          : supportsAudio
+            ? DEFAULT_VOLUME
+            : undefined;
+      const normalizedPan =
+        typeof rawClip.pan === 'number' && Number.isFinite(rawClip.pan)
+          ? rawClip.pan
+          : supportsAudio
+            ? DEFAULT_PAN
+            : undefined;
+      const normalizedFadeInSec =
+        typeof rawClip.fadeInSec === 'number' &&
+        Number.isFinite(rawClip.fadeInSec) &&
+        rawClip.fadeInSec >= 0
+          ? rawClip.fadeInSec
+          : supportsAudio
+            ? DEFAULT_FADE_IN_SEC
+            : undefined;
+      const normalizedFadeOutSec =
+        typeof rawClip.fadeOutSec === 'number' &&
+        Number.isFinite(rawClip.fadeOutSec) &&
+        rawClip.fadeOutSec >= 0
+          ? rawClip.fadeOutSec
+          : supportsAudio
+            ? DEFAULT_FADE_OUT_SEC
+            : undefined;
+
       return {
         ...(rawClip as unknown as Clip),
         trackId: typeof rawClip.trackId === 'string' ? rawClip.trackId : trackId,
         kind: clipKind,
         startMs: Math.max(0, Math.round(rawClip.startMs)),
         durationMs: Math.max(1, Math.round(rawClip.durationMs)),
+        ...(normalizedPlaybackRate !== undefined
+          ? { playbackRate: normalizedPlaybackRate }
+          : {}),
+        ...(normalizedVolume !== undefined ? { volume: normalizedVolume } : {}),
+        ...(normalizedPan !== undefined ? { pan: normalizedPan } : {}),
+        ...(normalizedFadeInSec !== undefined
+          ? { fadeInSec: normalizedFadeInSec }
+          : {}),
+        ...(normalizedFadeOutSec !== undefined
+          ? { fadeOutSec: normalizedFadeOutSec }
+          : {}),
       };
     });
 

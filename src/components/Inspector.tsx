@@ -8,8 +8,13 @@ import {
 } from 'react';
 import { useMediaStore } from '../store/mediaStore';
 import {
+  DEFAULT_FADE_IN_SEC,
+  DEFAULT_FADE_OUT_SEC,
+  DEFAULT_PAN,
+  DEFAULT_PLAYBACK_RATE,
   DEFAULT_TEXT_STYLE,
   DEFAULT_TRANSFORM,
+  DEFAULT_VOLUME,
   MAX_PLAYBACK_RATE,
   MIN_PLAYBACK_RATE,
   beginHistoryBatch,
@@ -244,14 +249,26 @@ function InspectorSection({
   );
 }
 
+function formatSliderValue(value: number, minDecimals = 0): string {
+  const normalized = value === 0 ? 0 : value;
+  if (!Number.isFinite(normalized)) return '0';
+  if (minDecimals <= 0) return String(normalized);
+  const text = String(normalized);
+  const dot = text.indexOf('.');
+  const currentDecimals = dot >= 0 ? text.length - dot - 1 : 0;
+  return currentDecimals < minDecimals ? normalized.toFixed(minDecimals) : text;
+}
+
 interface SliderNumberFieldProps {
   id: string;
   label: string;
   value: number;
+  defaultValue?: number;
   min: number;
   max: number;
   step: number;
   decimals?: number;
+  minDecimals?: number;
   unit?: string;
   extraLabel?: string;
   disabled?: boolean;
@@ -262,25 +279,35 @@ function SliderNumberField({
   id,
   label,
   value,
+  defaultValue,
   min,
   max,
   step,
   decimals = 0,
+  minDecimals = 0,
   unit = '',
   extraLabel,
   disabled = false,
   onChange,
 }: SliderNumberFieldProps) {
-  const safeValue = Number.isFinite(value) ? clamp(roundTo(value, decimals), min, max) : min;
-  const [draft, setDraft] = useState(() => String(safeValue));
+  const fallback =
+    defaultValue !== undefined && Number.isFinite(defaultValue)
+      ? clamp(roundTo(defaultValue, decimals), min, max)
+      : min;
+  const rawSafe = Number.isFinite(value)
+    ? clamp(roundTo(value, decimals), min, max)
+    : fallback;
+  const safeValue = rawSafe === 0 ? 0 : rawSafe;
+  const formattedValue = formatSliderValue(safeValue, minDecimals);
+  const [draft, setDraft] = useState(() => formattedValue);
   const editingRef = useRef(false);
   const batchingRef = useRef(false);
 
   useEffect(() => {
     if (!editingRef.current) {
-      setDraft(String(safeValue));
+      setDraft(formattedValue);
     }
-  }, [safeValue]);
+  }, [formattedValue]);
 
   const startBatch = () => {
     if (disabled || batchingRef.current) return;
@@ -307,10 +334,10 @@ function SliderNumberField({
     const parsed = Number.parseFloat(draft);
     if (Number.isFinite(parsed)) {
       const clamped = clamp(roundTo(parsed, decimals), min, max);
-      setDraft(String(clamped));
-      onChange(clamped);
+      setDraft(formatSliderValue(clamped, minDecimals));
+      onChange(clamped === 0 ? 0 : clamped);
     } else {
-      setDraft(String(safeValue));
+      setDraft(formattedValue);
     }
   };
 
@@ -362,7 +389,7 @@ function SliderNumberField({
               if (e.key === 'Enter') {
                 e.currentTarget.blur();
               } else if (e.key === 'Escape') {
-                setDraft(String(safeValue));
+                setDraft(formattedValue);
                 e.currentTarget.blur();
               }
             }}
@@ -569,16 +596,44 @@ export function Inspector() {
 
   const scalePct = roundTo(transform.scaleX * 100, 0);
   const opacityPct = roundTo(transform.opacity * 100, 0);
+  const safePlaybackRate =
+    typeof clip.playbackRate === 'number' &&
+    Number.isFinite(clip.playbackRate) &&
+    clip.playbackRate > 0
+      ? clip.playbackRate
+      : DEFAULT_PLAYBACK_RATE;
   const playbackRate = clamp(
-    clip.playbackRate ?? 1,
+    safePlaybackRate,
     MIN_PLAYBACK_RATE,
     MAX_PLAYBACK_RATE,
   );
-  const volumeDb = gainToDb(clip.volume ?? 1);
-  const panPct = clamp(roundTo((clip.pan ?? 0) * 100, 0), -100, 100);
+  const safeVolume =
+    typeof clip.volume === 'number' &&
+    Number.isFinite(clip.volume) &&
+    clip.volume >= 0
+      ? clip.volume
+      : DEFAULT_VOLUME;
+  const volumeDb = gainToDb(safeVolume);
+  const safePan =
+    typeof clip.pan === 'number' && Number.isFinite(clip.pan)
+      ? clip.pan
+      : DEFAULT_PAN;
+  const panPct = clamp(roundTo(safePan * 100, 0), -100, 100);
   const maxFadeSec = Math.max(0, roundTo(clip.durationMs / 1000, 1));
-  const fadeInSec = clamp(clip.fadeInSec ?? 0, 0, maxFadeSec);
-  const fadeOutSec = clamp(clip.fadeOutSec ?? 0, 0, maxFadeSec);
+  const safeFadeInSec =
+    typeof clip.fadeInSec === 'number' &&
+    Number.isFinite(clip.fadeInSec) &&
+    clip.fadeInSec >= 0
+      ? clip.fadeInSec
+      : DEFAULT_FADE_IN_SEC;
+  const safeFadeOutSec =
+    typeof clip.fadeOutSec === 'number' &&
+    Number.isFinite(clip.fadeOutSec) &&
+    clip.fadeOutSec >= 0
+      ? clip.fadeOutSec
+      : DEFAULT_FADE_OUT_SEC;
+  const fadeInSec = clamp(safeFadeInSec, 0, maxFadeSec);
+  const fadeOutSec = clamp(safeFadeOutSec, 0, maxFadeSec);
 
   const patchTransform = (patch: Partial<Transform>) => {
     updateClip(clip.id, {
@@ -868,16 +923,20 @@ export function Inspector() {
           <InspectorSection
             title="再生速度"
             disabled={disabled}
-            onReset={() => updateClip(clip.id, { playbackRate: 1 })}
+            onReset={() =>
+              updateClip(clip.id, { playbackRate: DEFAULT_PLAYBACK_RATE })
+            }
           >
             <SliderNumberField
               id="inspector-speed"
               label="速度"
               value={playbackRate}
+              defaultValue={DEFAULT_PLAYBACK_RATE}
               min={MIN_PLAYBACK_RATE}
               max={MAX_PLAYBACK_RATE}
               step={0.05}
               decimals={2}
+              minDecimals={1}
               unit="x"
               disabled={disabled}
               onChange={(rate) => updateClip(clip.id, { playbackRate: rate })}
@@ -891,10 +950,10 @@ export function Inspector() {
             disabled={disabled}
             onReset={() =>
               updateClip(clip.id, {
-                volume: 1,
-                pan: 0,
-                fadeInSec: 0,
-                fadeOutSec: 0,
+                volume: DEFAULT_VOLUME,
+                pan: DEFAULT_PAN,
+                fadeInSec: DEFAULT_FADE_IN_SEC,
+                fadeOutSec: DEFAULT_FADE_OUT_SEC,
               })
             }
           >
@@ -902,6 +961,7 @@ export function Inspector() {
               id="inspector-audio-volume"
               label="音量"
               value={volumeDb}
+              defaultValue={0}
               min={-60}
               max={12}
               step={0.5}
@@ -915,6 +975,7 @@ export function Inspector() {
               id="inspector-audio-pan"
               label="パン"
               value={panPct}
+              defaultValue={0}
               min={-100}
               max={100}
               step={1}
@@ -927,6 +988,7 @@ export function Inspector() {
               id="inspector-audio-fade-in"
               label="フェードイン"
               value={fadeInSec}
+              defaultValue={DEFAULT_FADE_IN_SEC}
               min={0}
               max={maxFadeSec}
               step={0.1}
@@ -939,6 +1001,7 @@ export function Inspector() {
               id="inspector-audio-fade-out"
               label="フェードアウト"
               value={fadeOutSec}
+              defaultValue={DEFAULT_FADE_OUT_SEC}
               min={0}
               max={maxFadeSec}
               step={0.1}
