@@ -1,7 +1,9 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
+use tauri::Manager;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -976,4 +978,341 @@ pub async fn pick_save_path(default_name: String) -> Result<Option<String>, Stri
     tauri::async_runtime::spawn_blocking(move || pick_save_path_sync(default_name))
         .await
         .map_err(|err| format!("保存ダイアログ処理が失敗しました: {err}"))?
+}
+
+const THUMBNAIL_MAX_WIDTH: u32 = 320;
+const THUMBNAIL_SEEK_SEC: &str = "0.5";
+const WAVEFORM_SAMPLE_RATE: &str = "2000";
+const DEFAULT_WAVEFORM_BUCKETS: usize = 320;
+const MIN_WAVEFORM_BUCKETS: usize = 64;
+const MAX_WAVEFORM_BUCKETS: usize = 2048;
+
+static TEMP_FILE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn build_cache_key(path: &Path, metadata: &std::fs::Metadata, extra: &str) -> String {
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mtime_nanos = metadata
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let file_size = metadata.len();
+
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for part in [
+        file_name.as_bytes(),
+        b"\0",
+        path.to_string_lossy().as_bytes(),
+        b"\0",
+        &mtime_nanos.to_le_bytes(),
+        &file_size.to_le_bytes(),
+        b"\0",
+        extra.as_bytes(),
+    ] {
+        for byte in part {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+
+    let safe_stem: String = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(32)
+        .collect();
+    let prefix = if safe_stem.is_empty() {
+        "media"
+    } else {
+        safe_stem.as_str()
+    };
+
+    format!("{prefix}-{hash:016x}")
+}
+
+fn next_temp_path(dir: &Path, cache_key: &str, ext: &str) -> PathBuf {
+    let seq = TEMP_FILE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    dir.join(format!(
+        ".tmp-{cache_key}-{}-{seq}.{ext}",
+        std::process::id()
+    ))
+}
+
+fn run_thumbnail_ffmpeg(
+    ffmpeg_path: &Path,
+    input_path: &Path,
+    output_path: &Path,
+    seek_sec: Option<&str>,
+) -> Result<(), String> {
+    let mut cmd = new_command(ffmpeg_path);
+    cmd.args(["-y", "-hide_banner", "-loglevel", "error"]);
+    if let Some(ss) = seek_sec {
+        cmd.args(["-ss", ss]);
+    }
+    cmd.arg("-i").arg(input_path).args([
+        "-frames:v",
+        "1",
+        "-vf",
+        &format!("scale='min({THUMBNAIL_MAX_WIDTH},iw)':-2"),
+        "-q:v",
+        "4",
+        "-f",
+        "image2",
+    ]);
+    cmd.arg(output_path);
+
+    let output = cmd
+        .output()
+        .map_err(|err| format!("ffmpeg の実行に失敗しました: {err}"))?;
+
+    if !output.status.success() {
+        let tail = stderr_tail(&output.stderr, 4, 300);
+        return Err(format!("サムネイル生成に失敗しました\n{tail}"));
+    }
+
+    let valid = std::fs::metadata(output_path)
+        .map(|m| m.is_file() && m.len() > 0)
+        .unwrap_or(false);
+    if !valid {
+        return Err("サムネイル出力が空です".to_string());
+    }
+
+    Ok(())
+}
+
+fn generate_thumbnail_sync(
+    cache_root: PathBuf,
+    raw_path: String,
+    kind: Option<String>,
+) -> Result<String, String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err("ファイルパスが空です".to_string());
+    }
+
+    let path = Path::new(trimmed);
+    let metadata = std::fs::metadata(path)
+        .map_err(|_| "ファイルが見つかりません".to_string())?;
+    if !metadata.is_file() {
+        return Err("ファイル以外の項目からはサムネイルを生成できません".to_string());
+    }
+
+    let ext = extension_lower(path).unwrap_or_default();
+    let kind_norm = kind.as_deref().map(|k| k.trim().to_ascii_lowercase());
+    let is_image = match kind_norm.as_deref() {
+        Some("image") => true,
+        Some("video") => false,
+        Some("audio") => return Err("音声ファイルにはサムネイルを生成できません".to_string()),
+        _ => {
+            if IMAGE_EXTENSIONS.contains(&ext.as_str()) {
+                true
+            } else if VIDEO_EXTENSIONS.contains(&ext.as_str()) {
+                false
+            } else {
+                return Err("サムネイル生成に対応していないファイル形式です".to_string());
+            }
+        }
+    };
+
+    let thumb_dir = cache_root.join("thumbnails");
+    std::fs::create_dir_all(&thumb_dir)
+        .map_err(|err| format!("キャッシュディレクトリの作成に失敗しました: {err}"))?;
+
+    let cache_key = build_cache_key(path, &metadata, "thumb-v1");
+    let thumb_path = thumb_dir.join(format!("{cache_key}.jpg"));
+
+    if std::fs::metadata(&thumb_path)
+        .map(|m| m.is_file() && m.len() > 0)
+        .unwrap_or(false)
+    {
+        return Ok(thumb_path.to_string_lossy().into_owned());
+    }
+
+    let ffmpeg_path = find_binary("ffmpeg")
+        .ok_or_else(|| "ffmpeg が見つかりません".to_string())?;
+    let tmp_path = next_temp_path(&thumb_dir, &cache_key, "jpg");
+
+    let result = if is_image {
+        run_thumbnail_ffmpeg(&ffmpeg_path, path, &tmp_path, None)
+    } else {
+        run_thumbnail_ffmpeg(&ffmpeg_path, path, &tmp_path, Some(THUMBNAIL_SEEK_SEC))
+            .or_else(|_| {
+                let _ = std::fs::remove_file(&tmp_path);
+                run_thumbnail_ffmpeg(&ffmpeg_path, path, &tmp_path, Some("0"))
+            })
+    };
+
+    if let Err(err) = result {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = std::fs::rename(&tmp_path, &thumb_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        // Handle race where another task already created the exact same cache file.
+        if !std::fs::metadata(&thumb_path)
+            .map(|m| m.is_file() && m.len() > 0)
+            .unwrap_or(false)
+        {
+            return Err(format!("サムネイルキャッシュの保存に失敗しました: {err}"));
+        }
+    }
+
+    Ok(thumb_path.to_string_lossy().into_owned())
+}
+
+fn extract_normalized_peaks(pcm_bytes: &[u8], target_buckets: usize) -> Vec<f32> {
+    let sample_count = pcm_bytes.len() / 2;
+    if sample_count == 0 {
+        return Vec::new();
+    }
+
+    let bucket_count = sample_count.min(target_buckets.max(1));
+    let mut peaks = vec![0.0_f32; bucket_count];
+    let mut global_max = 0.0_f32;
+
+    for i in 0..sample_count {
+        let offset = i * 2;
+        let sample = i16::from_le_bytes([pcm_bytes[offset], pcm_bytes[offset + 1]]);
+        let amp = (sample as i32).abs() as f32 / 32768.0;
+        let bucket = (i * bucket_count) / sample_count;
+        let slot = &mut peaks[bucket];
+        if amp > *slot {
+            *slot = amp;
+        }
+        if amp > global_max {
+            global_max = amp;
+        }
+    }
+
+    if global_max > 0.0 {
+        for peak in &mut peaks {
+            let normalized = (*peak / global_max).clamp(0.0, 1.0);
+            *peak = (normalized * 1000.0).round() / 1000.0;
+        }
+    }
+
+    peaks
+}
+
+fn generate_waveform_sync(
+    cache_root: PathBuf,
+    raw_path: String,
+    samples: Option<usize>,
+) -> Result<Vec<f32>, String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err("ファイルパスが空です".to_string());
+    }
+
+    let path = Path::new(trimmed);
+    let metadata = std::fs::metadata(path)
+        .map_err(|_| "ファイルが見つかりません".to_string())?;
+    if !metadata.is_file() {
+        return Err("ファイル以外の項目からは波形を生成できません".to_string());
+    }
+
+    let bucket_count = samples
+        .unwrap_or(DEFAULT_WAVEFORM_BUCKETS)
+        .clamp(MIN_WAVEFORM_BUCKETS, MAX_WAVEFORM_BUCKETS);
+
+    let waveform_dir = cache_root.join("waveforms");
+    std::fs::create_dir_all(&waveform_dir)
+        .map_err(|err| format!("キャッシュディレクトリの作成に失敗しました: {err}"))?;
+
+    let cache_key = build_cache_key(path, &metadata, &format!("wave-v1-{bucket_count}"));
+    let waveform_path = waveform_dir.join(format!("{cache_key}.json"));
+
+    if let Ok(cached_bytes) = std::fs::read(&waveform_path) {
+        if let Ok(cached_peaks) = serde_json::from_slice::<Vec<f32>>(&cached_bytes) {
+            return Ok(cached_peaks);
+        }
+    }
+
+    let ffmpeg_path = find_binary("ffmpeg")
+        .ok_or_else(|| "ffmpeg が見つかりません".to_string())?;
+
+    let mut cmd = new_command(&ffmpeg_path);
+    cmd.args(["-hide_banner", "-loglevel", "error", "-i"])
+        .arg(path)
+        .args([
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            WAVEFORM_SAMPLE_RATE,
+            "-f",
+            "s16le",
+            "pipe:1",
+        ]);
+
+    let output = cmd
+        .output()
+        .map_err(|err| format!("ffmpeg の実行に失敗しました: {err}"))?;
+
+    if !output.status.success() {
+        let tail = stderr_tail(&output.stderr, 4, 300);
+        return Err(format!("波形抽出に失敗しました\n{tail}"));
+    }
+
+    let peaks = extract_normalized_peaks(&output.stdout, bucket_count);
+    let json = serde_json::to_vec(&peaks)
+        .map_err(|err| format!("波形データのJSON変換に失敗しました: {err}"))?;
+
+    let tmp_path = next_temp_path(&waveform_dir, &cache_key, "json");
+    if let Err(err) = std::fs::write(&tmp_path, &json) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("波形キャッシュの書き込みに失敗しました: {err}"));
+    }
+
+    if let Err(err) = std::fs::rename(&tmp_path, &waveform_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        if !waveform_path.is_file() {
+            return Err(format!("波形キャッシュの保存に失敗しました: {err}"));
+        }
+    }
+
+    Ok(peaks)
+}
+
+#[tauri::command]
+pub async fn generate_thumbnail(
+    app: tauri::AppHandle,
+    path: String,
+    kind: Option<String>,
+) -> Result<String, String> {
+    let cache_root = app
+        .path()
+        .app_cache_dir()
+        .map_err(|err| format!("キャッシュディレクトリを解決できませんでした: {err}"))?;
+    tauri::async_runtime::spawn_blocking(move || generate_thumbnail_sync(cache_root, path, kind))
+        .await
+        .map_err(|err| format!("サムネイル生成タスクが失敗しました: {err}"))?
+}
+
+#[tauri::command]
+pub async fn generate_waveform(
+    app: tauri::AppHandle,
+    path: String,
+    samples: Option<usize>,
+) -> Result<Vec<f32>, String> {
+    let cache_root = app
+        .path()
+        .app_cache_dir()
+        .map_err(|err| format!("キャッシュディレクトリを解決できませんでした: {err}"))?;
+    tauri::async_runtime::spawn_blocking(move || generate_waveform_sync(cache_root, path, samples))
+        .await
+        .map_err(|err| format!("波形生成タスクが失敗しました: {err}"))?
 }

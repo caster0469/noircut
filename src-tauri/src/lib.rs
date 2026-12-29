@@ -7,6 +7,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             ffmpeg::check_ffmpeg_status,
             ffmpeg::probe_media,
+            ffmpeg::generate_thumbnail,
+            ffmpeg::generate_waveform,
             ffmpeg::export_mp4,
             ffmpeg::pick_save_path,
             project_io::save_project,

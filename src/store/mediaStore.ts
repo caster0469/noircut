@@ -13,6 +13,8 @@ export interface MediaStoreState {
   selectedAssetId: string | null;
   importing: boolean;
   toasts: ToastNotice[];
+  thumbnails: Record<string, string>;
+  waveforms: Record<string, number[]>;
 }
 
 const TOAST_TTL_MS = 4500;
@@ -23,10 +25,15 @@ let state: MediaStoreState = {
   selectedAssetId: null,
   importing: false,
   toasts: [],
+  thumbnails: {},
+  waveforms: {},
 };
 
 let nextToastId = 1;
+let cacheEpoch = 0;
 const toastTimers = new Map<number, ReturnType<typeof setTimeout>>();
+const inFlightThumbnails = new Set<string>();
+const inFlightWaveforms = new Set<string>();
 const listeners = new Set<() => void>();
 
 function emit(next: MediaStoreState) {
@@ -55,6 +62,78 @@ function basenameOf(filePath: string): string {
   const normalized = normalizePathKey(filePath);
   const idx = normalized.lastIndexOf('/');
   return idx >= 0 ? normalized.slice(idx + 1) : normalized;
+}
+
+function hasAsset(id: string): boolean {
+  return state.assets.some((asset) => asset.id === id);
+}
+
+function scheduleAssetCacheGeneration(asset: MediaAsset): void {
+  const epoch = cacheEpoch;
+  const assetId = asset.id;
+
+  if (
+    (asset.kind === 'video' || asset.kind === 'image') &&
+    !state.thumbnails[assetId] &&
+    !inFlightThumbnails.has(assetId)
+  ) {
+    inFlightThumbnails.add(assetId);
+    void invoke<string>('generate_thumbnail', {
+      path: asset.path,
+      kind: asset.kind,
+    })
+      .then((thumbnailPath) => {
+        if (epoch !== cacheEpoch || !hasAsset(assetId) || !thumbnailPath) return;
+        if (state.thumbnails[assetId] === thumbnailPath) return;
+        emit({
+          ...state,
+          thumbnails: {
+            ...state.thumbnails,
+            [assetId]: thumbnailPath,
+          },
+        });
+      })
+      .catch(() => {
+        // Keep flat fallback when thumbnail generation is unavailable or fails.
+      })
+      .finally(() => {
+        inFlightThumbnails.delete(assetId);
+      });
+  }
+
+  if (
+    (asset.kind === 'audio' || (asset.kind === 'video' && asset.hasAudio)) &&
+    !state.waveforms[assetId] &&
+    !inFlightWaveforms.has(assetId)
+  ) {
+    inFlightWaveforms.add(assetId);
+    void invoke<number[]>('generate_waveform', {
+      path: asset.path,
+    })
+      .then((peaks) => {
+        if (
+          epoch !== cacheEpoch ||
+          !hasAsset(assetId) ||
+          !Array.isArray(peaks) ||
+          peaks.length === 0
+        ) {
+          return;
+        }
+        emit({
+          ...state,
+          waveforms: {
+            ...state.waveforms,
+            [assetId]: peaks,
+          },
+        });
+      })
+      .catch(() => {
+        // Keep flat fallback when waveform extraction is unavailable or fails.
+      })
+      .finally(() => {
+        inFlightWaveforms.delete(assetId);
+      });
+  }
 }
 
 export function dismissToast(id: number): void {
@@ -110,7 +189,19 @@ export function removeAsset(id: string): void {
   if (assets.length === state.assets.length) return;
   const selectedAssetId =
     state.selectedAssetId === id ? null : state.selectedAssetId;
-  emit({ ...state, assets, selectedAssetId });
+
+  let thumbnails = state.thumbnails;
+  if (id in thumbnails) {
+    thumbnails = { ...thumbnails };
+    delete thumbnails[id];
+  }
+  let waveforms = state.waveforms;
+  if (id in waveforms) {
+    waveforms = { ...waveforms };
+    delete waveforms[id];
+  }
+
+  emit({ ...state, assets, selectedAssetId, thumbnails, waveforms });
 }
 
 export function addAsset(asset: MediaAsset): boolean {
@@ -123,6 +214,7 @@ export function addAsset(asset: MediaAsset): boolean {
     assets: [...state.assets, asset],
     selectedAssetId: state.selectedAssetId ?? asset.id,
   });
+  scheduleAssetCacheGeneration(asset);
   return true;
 }
 
@@ -186,21 +278,34 @@ export function subscribeMediaStore(listener: () => void): () => void {
 }
 
 export function setAssets(assets: MediaAsset[]): void {
+  cacheEpoch += 1;
+  inFlightThumbnails.clear();
+  inFlightWaveforms.clear();
   const nextAssets = assets.map((asset) => ({ ...asset }));
   emit({
     ...state,
     assets: nextAssets,
     selectedAssetId: nextAssets.length > 0 ? nextAssets[0].id : null,
     importing: false,
+    thumbnails: {},
+    waveforms: {},
   });
+  for (const asset of nextAssets) {
+    scheduleAssetCacheGeneration(asset);
+  }
 }
 
 export function resetMediaStore(): void {
+  cacheEpoch += 1;
+  inFlightThumbnails.clear();
+  inFlightWaveforms.clear();
   emit({
     ...state,
     assets: [],
     selectedAssetId: null,
     importing: false,
+    thumbnails: {},
+    waveforms: {},
   });
 }
 

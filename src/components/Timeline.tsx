@@ -9,7 +9,9 @@ import {
   type ReactNode,
   type WheelEvent as ReactWheelEvent,
 } from 'react';
-import type { Clip, Track, TrackKind } from '../types/project';
+import { convertFileSrc } from '@tauri-apps/api/core';
+import type { Clip, MediaAsset, Track, TrackKind } from '../types/project';
+import { getMediaState, useMediaStore } from '../store/mediaStore';
 import {
   addTrack,
   beginHistoryBatch,
@@ -689,6 +691,137 @@ function drawRuler(
   }
 }
 
+type ThumbnailCacheEntry = HTMLImageElement | 'loading' | 'error';
+
+interface TimelineMediaContext {
+  assetByPath: Map<string, MediaAsset>;
+  thumbnails: Record<string, string>;
+  waveforms: Record<string, number[]>;
+  thumbnailImages: Map<string, ThumbnailCacheEntry>;
+  onRequestThumbnail: (thumbnailPath: string) => void;
+}
+
+function normalizePathKey(filePath: string): string {
+  return filePath.trim().replace(/\\/g, '/');
+}
+
+function toAssetSrc(filePath: string): string {
+  try {
+    return convertFileSrc(filePath);
+  } catch {
+    return filePath;
+  }
+}
+
+function drawClipThumbnails(
+  ctx: CanvasRenderingContext2D,
+  clipX: number,
+  clipY: number,
+  clipW: number,
+  clipH: number,
+  viewportW: number,
+  img: HTMLImageElement,
+): void {
+  const innerX = clipX + 1;
+  const innerY = clipY + 1;
+  const innerW = clipW - 2;
+  const innerH = clipH - 2;
+  if (innerW <= 2 || innerH <= 2) return;
+
+  const aspect =
+    img.naturalHeight > 0 ? img.naturalWidth / img.naturalHeight : 16 / 9;
+  const tileW = Math.max(18, Math.min(120, Math.round(innerH * aspect)));
+  const visLeft = Math.max(innerX, 0);
+  const visRight = Math.min(innerX + innerW, viewportW);
+  if (visRight <= visLeft) return;
+
+  const firstTileIdx = Math.max(0, Math.floor((visLeft - innerX) / tileW));
+  const lastTileIdx = Math.ceil((visRight - innerX) / tileW);
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(innerX, innerY, innerW, innerH);
+  ctx.clip();
+
+  for (let i = firstTileIdx; i < lastTileIdx; i++) {
+    const tx = innerX + i * tileW;
+    if (tx >= innerX + innerW) break;
+    ctx.drawImage(img, tx, innerY, tileW, innerH);
+  }
+
+  // Subtle dark veil so the flat clip label remains crisp and readable.
+  ctx.fillStyle = 'rgba(10, 10, 10, 0.45)';
+  ctx.fillRect(innerX, innerY, innerW, innerH);
+  ctx.restore();
+}
+
+function drawClipWaveform(
+  ctx: CanvasRenderingContext2D,
+  clip: Clip,
+  asset: MediaAsset,
+  peaks: number[],
+  clipX: number,
+  clipY: number,
+  clipW: number,
+  clipH: number,
+  viewportW: number,
+): void {
+  if (peaks.length === 0 || clipW < 8) return;
+  const innerX = clipX + 1;
+  const innerY = clipY + 1;
+  const innerW = clipW - 2;
+  const innerH = clipH - 2;
+  if (innerW <= 2 || innerH <= 4) return;
+
+  const visStartX = Math.max(innerX, 0);
+  const visEndX = Math.min(innerX + innerW, viewportW);
+  if (visEndX <= visStartX) return;
+
+  const sourceDurationMs = asset.durationMs > 0 ? asset.durationMs : clip.durationMs;
+  const sourceInMs = Math.max(0, clip.sourceInMs ?? 0);
+  const startRatio = Math.max(0, Math.min(1, sourceInMs / sourceDurationMs));
+  const endRatio = Math.max(
+    startRatio,
+    Math.min(1, (sourceInMs + clip.durationMs) / sourceDurationMs),
+  );
+  if (endRatio <= startRatio) return;
+
+  const midY = innerY + innerH / 2;
+  const maxAmp = innerH * 0.36;
+  const stepPx = 2;
+  const firstStep = Math.floor((visStartX - innerX) / stepPx) * stepPx;
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(innerX, innerY, innerW, innerH);
+  ctx.clip();
+
+  ctx.strokeStyle = 'rgba(245, 245, 245, 0.32)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (let localX = firstStep; localX < innerW; localX += stepPx) {
+    const x = innerX + localX;
+    if (x > visEndX) break;
+    const t0 = startRatio + (localX / innerW) * (endRatio - startRatio);
+    const t1 = startRatio + ((localX + stepPx) / innerW) * (endRatio - startRatio);
+    const idx0 = Math.max(0, Math.min(peaks.length - 1, Math.floor(t0 * peaks.length)));
+    const idx1 = Math.max(idx0 + 1, Math.min(peaks.length, Math.ceil(t1 * peaks.length)));
+    let maxPeak = 0;
+    for (let i = idx0; i < idx1; i++) {
+      const value = peaks[i];
+      if (Number.isFinite(value) && value > maxPeak) {
+        maxPeak = value;
+      }
+    }
+    const amp = Math.max(0.5, Math.min(1, maxPeak) * maxAmp);
+    const alignedX = Math.floor(x) + 0.5;
+    ctx.moveTo(alignedX, midY - amp);
+    ctx.lineTo(alignedX, midY + amp);
+  }
+  ctx.stroke();
+  ctx.restore();
+}
+
 function drawTracks(
   canvas: HTMLCanvasElement,
   width: number,
@@ -702,6 +835,7 @@ function drawTracks(
   playheadMs: number,
   snapGuideMs: number | null,
   palette: Palette,
+  media: TimelineMediaContext,
 ): void {
   const ctx = fitCanvas(canvas, width, height);
   if (!ctx) return;
@@ -791,9 +925,43 @@ function drawTracks(
       ctx.save();
       ctx.globalAlpha = alpha;
 
-      // Block body
+      // Block body (flat fallback maintained before thumbnails/waveforms load)
       ctx.fillStyle = baseColor;
       ctx.fillRect(clipX, clipY, clipW, clipH);
+
+      const sourceAsset = clip.sourcePath
+        ? media.assetByPath.get(normalizePathKey(clip.sourcePath))
+        : undefined;
+
+      if (track.kind === 'video' && sourceAsset) {
+        const thumbPath = media.thumbnails[sourceAsset.id];
+        if (thumbPath) {
+          const cached = media.thumbnailImages.get(thumbPath);
+          if (cached instanceof HTMLImageElement) {
+            drawClipThumbnails(ctx, clipX, clipY, clipW, clipH, width, cached);
+          } else if (cached === undefined) {
+            media.onRequestThumbnail(thumbPath);
+          }
+        }
+      } else if (
+        (track.kind === 'audio' || track.kind === 'bgm') &&
+        sourceAsset
+      ) {
+        const peaks = media.waveforms[sourceAsset.id];
+        if (peaks && peaks.length > 0) {
+          drawClipWaveform(
+            ctx,
+            clip,
+            sourceAsset,
+            peaks,
+            clipX,
+            clipY,
+            clipW,
+            clipH,
+            width,
+          );
+        }
+      }
 
       // Subtle inner top highlight for flat depth
       ctx.fillStyle = 'rgba(255, 255, 255, 0.06)';
@@ -934,6 +1102,11 @@ export function Timeline() {
     canUndo,
     canRedo,
   } = useTimelineStore();
+  const {
+    assets: mediaAssets,
+    thumbnails: mediaThumbnails,
+    waveforms: mediaWaveforms,
+  } = useMediaStore();
 
   const [addMenuOpen, setAddMenuOpen] = useState(false);
   const [contextMenu, setContextMenu] = useState<ClipContextMenuState | null>(
@@ -955,6 +1128,8 @@ export function Timeline() {
   const dragRef = useRef<DragSession | null>(null);
   const snapGuideMsRef = useRef<number | null>(null);
   const rafRef = useRef<number | null>(null);
+  const thumbnailImagesRef = useRef<Map<string, ThumbnailCacheEntry>>(new Map());
+  const requestThumbnailRef = useRef<(thumbnailPath: string) => void>(() => {});
 
   const selectedClipTrack = useMemo(() => {
     if (!selectedClipId) return null;
@@ -981,6 +1156,12 @@ export function Timeline() {
     paletteRef.current = palette;
 
     const current = getTimelineState();
+    const mediaState = getMediaState();
+    const assetByPath = new Map<string, MediaAsset>();
+    for (const asset of mediaState.assets) {
+      assetByPath.set(normalizePathKey(asset.path), asset);
+    }
+
     const currentPxPerSec = BASE_PX_PER_SECOND * current.zoom;
     const { left, top } = scrollPosRef.current;
 
@@ -1014,6 +1195,14 @@ export function Timeline() {
         current.playheadMs,
         snapGuideMsRef.current,
         palette,
+        {
+          assetByPath,
+          thumbnails: mediaState.thumbnails,
+          waveforms: mediaState.waveforms,
+          thumbnailImages: thumbnailImagesRef.current,
+          onRequestThumbnail: (thumbnailPath) =>
+            requestThumbnailRef.current(thumbnailPath),
+        },
       );
     }
   }, []);
@@ -1025,6 +1214,32 @@ export function Timeline() {
       renderCanvases();
     });
   }, [renderCanvases]);
+
+  useEffect(() => {
+    requestThumbnailRef.current = (thumbnailPath: string) => {
+      const cache = thumbnailImagesRef.current;
+      if (cache.has(thumbnailPath)) return;
+      cache.set(thumbnailPath, 'loading');
+      const img = new Image();
+      img.decoding = 'async';
+      img.onload = () => {
+        if (cache.get(thumbnailPath) !== 'loading') return;
+        cache.set(thumbnailPath, img);
+        scheduleDraw();
+      };
+      img.onerror = () => {
+        if (cache.get(thumbnailPath) !== 'loading') return;
+        cache.set(thumbnailPath, 'error');
+      };
+      img.src = toAssetSrc(thumbnailPath);
+    };
+  }, [scheduleDraw]);
+
+  useEffect(() => {
+    if (mediaAssets.length === 0) {
+      thumbnailImagesRef.current.clear();
+    }
+  }, [mediaAssets.length]);
 
   // Initial palette read and redraw on store/viewport changes
   useEffect(() => {
@@ -1039,6 +1254,9 @@ export function Timeline() {
     snapEnabled,
     viewport.width,
     viewport.height,
+    mediaAssets,
+    mediaThumbnails,
+    mediaWaveforms,
     renderCanvases,
   ]);
 
