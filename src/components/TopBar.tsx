@@ -1,9 +1,47 @@
 import { useEffect, useMemo, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { showToast, useMediaStore } from '../store/mediaStore';
-import { useTimelineStore } from '../store/timelineStore';
+import { redo, undo, useTimelineStore } from '../store/timelineStore';
 import type { MediaAsset, MediaKind } from '../types/project';
 import { ExportIcon, LogoMark } from './Icons';
+
+function UndoIcon({ size = 13 }: { size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.4}
+      strokeLinecap="square"
+      strokeLinejoin="miter"
+      aria-hidden="true"
+    >
+      <path d="M5.5 4L2.5 7L5.5 10" />
+      <path d="M3 7H10C11.9 7 13.5 8.6 13.5 10.5C13.5 12 12.6 13 11 13" />
+    </svg>
+  );
+}
+
+function RedoIcon({ size = 13 }: { size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.4}
+      strokeLinecap="square"
+      strokeLinejoin="miter"
+      aria-hidden="true"
+    >
+      <path d="M10.5 4L13.5 7L10.5 10" />
+      <path d="M13 7H6C4.1 7 2.5 8.6 2.5 10.5C2.5 12 3.4 13 5 13" />
+    </svg>
+  );
+}
 
 interface BinaryStatus {
   available: boolean;
@@ -128,7 +166,7 @@ function extractErrorText(err: unknown): string {
 
 export function TopBar({ projectName }: TopBarProps) {
   const { assets } = useMediaStore();
-  const { tracks } = useTimelineStore();
+  const { tracks, canUndo, canRedo } = useTimelineStore();
 
   const [ffmpegStatus, setFfmpegStatus] = useState<FfmpegStatus | null>(null);
   const [checkFailed, setCheckFailed] = useState(false);
@@ -376,6 +414,45 @@ export function TopBar({ projectName }: TopBarProps) {
             <LogoMark size={16} />
           </span>
           <span className="brand-name">NoirCut</span>
+          <span
+            className="toolbar-divider"
+            aria-hidden="true"
+            style={{ marginLeft: 'var(--space-2)' }}
+          />
+          <button
+            type="button"
+            className="icon-button"
+            id="btn-history-undo"
+            disabled={!canUndo}
+            title="元に戻す (Ctrl+Z)"
+            aria-label="Undo"
+            onClick={() => {
+              undo();
+            }}
+            style={{
+              opacity: canUndo ? 1 : 0.3,
+              cursor: canUndo ? 'pointer' : 'default',
+            }}
+          >
+            <UndoIcon size={13} />
+          </button>
+          <button
+            type="button"
+            className="icon-button"
+            id="btn-history-redo"
+            disabled={!canRedo}
+            title="やり直す (Ctrl+Shift+Z / Ctrl+Y)"
+            aria-label="Redo"
+            onClick={() => {
+              redo();
+            }}
+            style={{
+              opacity: canRedo ? 1 : 0.3,
+              cursor: canRedo ? 'pointer' : 'default',
+            }}
+          >
+            <RedoIcon size={13} />
+          </button>
         </div>
 
         <div className="topbar-center" aria-label="Active project">

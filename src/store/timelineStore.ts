@@ -12,6 +12,14 @@ export interface TimelineStoreState {
   zoom: number;
   snapEnabled: boolean;
   tool: TimelineTool;
+  canUndo: boolean;
+  canRedo: boolean;
+}
+
+interface HistorySnapshot {
+  tracks: Track[];
+  selectedTrackId: string | null;
+  selectedClipId: string | null;
 }
 
 export const MIN_ZOOM = 0.25;
@@ -20,6 +28,8 @@ export const ZOOM_STEPS = [0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4] as const;
 export const MIN_CLIP_DURATION_MS = 100;
 export const DEFAULT_IMAGE_DURATION_MS = 5000;
 export const DEFAULT_TIMELINE_DURATION_MS = 30000;
+export const DEFAULT_FPS = 30;
+const MAX_HISTORY = 100;
 
 const TRACK_PREFIX: Record<TrackKind, string> = {
   video: 'V',
@@ -85,6 +95,10 @@ const INITIAL_TRACKS: Track[] = [
 let nextTrackSeq = 1;
 let nextClipSeq = 1;
 
+let past: HistorySnapshot[] = [];
+let future: HistorySnapshot[] = [];
+let batchStartSnapshot: HistorySnapshot | null = null;
+
 let state: TimelineStoreState = {
   tracks: INITIAL_TRACKS,
   selectedTrackId: null,
@@ -93,12 +107,86 @@ let state: TimelineStoreState = {
   zoom: 1,
   snapEnabled: true,
   tool: 'select',
+  canUndo: false,
+  canRedo: false,
 };
 
 const listeners = new Set<() => void>();
 
+function cloneTracks(tracks: Track[]): Track[] {
+  return tracks.map((track) => ({
+    ...track,
+    clips: track.clips.map((clip) => ({ ...clip })),
+  }));
+}
+
+function captureSnapshot(source: TimelineStoreState = state): HistorySnapshot {
+  return {
+    tracks: cloneTracks(source.tracks),
+    selectedTrackId: source.selectedTrackId,
+    selectedClipId: source.selectedClipId,
+  };
+}
+
+function tracksEqual(a: Track[], b: Track[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const ta = a[i];
+    const tb = b[i];
+    if (
+      ta.id !== tb.id ||
+      ta.name !== tb.name ||
+      ta.kind !== tb.kind ||
+      ta.order !== tb.order ||
+      ta.muted !== tb.muted ||
+      ta.locked !== tb.locked ||
+      ta.hidden !== tb.hidden ||
+      ta.clips.length !== tb.clips.length
+    ) {
+      return false;
+    }
+    for (let j = 0; j < ta.clips.length; j++) {
+      const ca = ta.clips[j];
+      const cb = tb.clips[j];
+      if (
+        ca.id !== cb.id ||
+        ca.trackId !== cb.trackId ||
+        ca.kind !== cb.kind ||
+        ca.name !== cb.name ||
+        ca.startMs !== cb.startMs ||
+        ca.durationMs !== cb.durationMs ||
+        ca.sourcePath !== cb.sourcePath ||
+        ca.sourceInMs !== cb.sourceInMs ||
+        ca.muted !== cb.muted ||
+        ca.volume !== cb.volume ||
+        ca.textContent !== cb.textContent
+      ) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+function pushHistory(snapshot: HistorySnapshot): void {
+  past.push(snapshot);
+  if (past.length > MAX_HISTORY) {
+    past = past.slice(past.length - MAX_HISTORY);
+  }
+  future = [];
+}
+
+function recordHistoryIfUnbatched(): void {
+  if (batchStartSnapshot !== null) return;
+  pushHistory(captureSnapshot());
+}
+
 function emit(next: TimelineStoreState): void {
-  state = next;
+  state = {
+    ...next,
+    canUndo: past.length > 0,
+    canRedo: future.length > 0,
+  };
   for (const listener of listeners) {
     listener();
   }
@@ -239,7 +327,104 @@ export function getTimelineContentEndMs(tracks: Track[]): number {
   return maxEnd;
 }
 
-export function addTrack(kind: TrackKind): Track {
+export function getTotalClipDurationMs(tracks: Track[]): number {
+  let maxEnd = 0;
+  for (const track of tracks) {
+    for (const clip of track.clips) {
+      const end = clip.startMs + clip.durationMs;
+      if (end > maxEnd) maxEnd = end;
+    }
+  }
+  return maxEnd;
+}
+
+export function stepPlayheadFrames(
+  direction: -1 | 1,
+  fps: number = DEFAULT_FPS,
+): void {
+  const safeFps = Number.isFinite(fps) && fps > 0 ? fps : DEFAULT_FPS;
+  const curMs = state.playheadMs;
+  const frameIndex = Math.round((curMs / 1000) * safeFps);
+  const nextFrame = Math.max(0, frameIndex + direction);
+  const nextMs = Math.round((nextFrame * 1000) / safeFps);
+  const limit = getTotalClipDurationMs(state.tracks);
+  setPlayheadMs(limit > 0 ? Math.min(limit, nextMs) : nextMs);
+}
+
+export function beginHistoryBatch(): void {
+  if (batchStartSnapshot === null) {
+    batchStartSnapshot = captureSnapshot();
+  }
+}
+
+export function commitHistoryBatch(): void {
+  if (batchStartSnapshot === null) return;
+  const snapshot = batchStartSnapshot;
+  batchStartSnapshot = null;
+
+  if (!tracksEqual(snapshot.tracks, state.tracks)) {
+    pushHistory(snapshot);
+    emit({ ...state });
+  }
+}
+
+export function cancelHistoryBatch(): void {
+  batchStartSnapshot = null;
+}
+
+export function undo(): boolean {
+  if (batchStartSnapshot !== null) {
+    const restored = batchStartSnapshot;
+    batchStartSnapshot = null;
+    emit({
+      ...state,
+      tracks: restored.tracks,
+      selectedTrackId: restored.selectedTrackId,
+      selectedClipId: restored.selectedClipId,
+    });
+    return true;
+  }
+
+  if (past.length === 0) return false;
+  const prev = past.pop()!;
+  future.push(captureSnapshot());
+  if (future.length > MAX_HISTORY) {
+    future = future.slice(future.length - MAX_HISTORY);
+  }
+  emit({
+    ...state,
+    tracks: prev.tracks,
+    selectedTrackId: prev.selectedTrackId,
+    selectedClipId: prev.selectedClipId,
+  });
+  return true;
+}
+
+export function redo(): boolean {
+  if (batchStartSnapshot !== null) {
+    batchStartSnapshot = null;
+  }
+
+  if (future.length === 0) return false;
+  const next = future.pop()!;
+  past.push(captureSnapshot());
+  if (past.length > MAX_HISTORY) {
+    past = past.slice(past.length - MAX_HISTORY);
+  }
+  emit({
+    ...state,
+    tracks: next.tracks,
+    selectedTrackId: next.selectedTrackId,
+    selectedClipId: next.selectedClipId,
+  });
+  return true;
+}
+
+function addTrackInternal(kind: TrackKind, recordHistory: boolean): Track {
+  if (recordHistory) {
+    recordHistoryIfUnbatched();
+  }
+
   const newTrack: Track = {
     id: createId(kind, nextTrackSeq++),
     name: nextTrackName(state.tracks, kind),
@@ -264,9 +449,19 @@ export function addTrack(kind: TrackKind): Track {
   return newTrack;
 }
 
+export function addTrack(kind: TrackKind): Track {
+  return addTrackInternal(kind, true);
+}
+
 export function removeTrack(trackId: string): boolean {
   const target = state.tracks.find((track) => track.id === trackId);
   if (!target) return false;
+  if (target.locked) {
+    showToast(`${target.name} はロックされているため削除できません`, 'info');
+    return false;
+  }
+
+  recordHistoryIfUnbatched();
 
   const removedSelectedClip =
     state.selectedClipId !== null &&
@@ -290,14 +485,25 @@ export function removeTrack(trackId: string): boolean {
 export function toggleTrackHidden(trackId: string): void {
   const idx = state.tracks.findIndex((t) => t.id === trackId);
   if (idx < 0) return;
+  recordHistoryIfUnbatched();
   const nextTracks = [...state.tracks];
   nextTracks[idx] = { ...nextTracks[idx], hidden: !nextTracks[idx].hidden };
+  emit({ ...state, tracks: nextTracks });
+}
+
+export function toggleTrackMuted(trackId: string): void {
+  const idx = state.tracks.findIndex((t) => t.id === trackId);
+  if (idx < 0) return;
+  recordHistoryIfUnbatched();
+  const nextTracks = [...state.tracks];
+  nextTracks[idx] = { ...nextTracks[idx], muted: !nextTracks[idx].muted };
   emit({ ...state, tracks: nextTracks });
 }
 
 export function toggleTrackLocked(trackId: string): void {
   const idx = state.tracks.findIndex((t) => t.id === trackId);
   if (idx < 0) return;
+  recordHistoryIfUnbatched();
   const nextTracks = [...state.tracks];
   nextTracks[idx] = { ...nextTracks[idx], locked: !nextTracks[idx].locked };
   emit({ ...state, tracks: nextTracks });
@@ -394,13 +600,19 @@ export function addMediaAssetToTimeline(
     targetTrack = state.tracks.find((t) => t.kind === targetKind);
   }
 
+  const preAddSnapshot = captureSnapshot();
+
   if (!targetTrack) {
-    targetTrack = addTrack(targetKind);
+    targetTrack = addTrackInternal(targetKind, false);
   }
 
   if (targetTrack.locked) {
     showToast(`${targetTrack.name} はロックされているため配置できません`, 'info');
     return null;
+  }
+
+  if (batchStartSnapshot === null) {
+    pushHistory(preAddSnapshot);
   }
 
   const rawDuration =
@@ -472,6 +684,8 @@ export function moveClip(
   ) {
     return false;
   }
+
+  recordHistoryIfUnbatched();
 
   const updatedClip: Clip = {
     ...location.clip,
@@ -557,6 +771,8 @@ export function trimClip(
     };
   }
 
+  recordHistoryIfUnbatched();
+
   const nextTracks = state.tracks.map((t) =>
     t.id === track.id
       ? {
@@ -593,6 +809,8 @@ export function splitClipAtPlayhead(
   if (splitMs <= clip.startMs + 10 || splitMs >= clipEnd - 10) {
     return false;
   }
+
+  recordHistoryIfUnbatched();
 
   const leftDuration = splitMs - clip.startMs;
   const rightDuration = clipEnd - splitMs;
@@ -636,6 +854,8 @@ export function deleteClip(clipId: string): boolean {
     return false;
   }
 
+  recordHistoryIfUnbatched();
+
   const nextTracks = state.tracks.map((t) =>
     t.id === location.track.id
       ? { ...t, clips: t.clips.filter((c) => c.id !== clipId) }
@@ -655,6 +875,47 @@ export function deleteClip(clipId: string): boolean {
 export function deleteSelectedClip(): boolean {
   if (!state.selectedClipId) return false;
   return deleteClip(state.selectedClipId);
+}
+
+export function rippleDeleteClip(clipId: string): boolean {
+  const location = findClipLocation(state.tracks, clipId);
+  if (!location) return false;
+  if (location.track.locked) {
+    showToast(`${location.track.name} はロックされているため削除できません`, 'info');
+    return false;
+  }
+
+  recordHistoryIfUnbatched();
+
+  const { clip: target, track } = location;
+  const targetEnd = target.startMs + target.durationMs;
+  const shiftMs = target.durationMs;
+
+  const nextTracks = state.tracks.map((t) => {
+    if (t.id !== track.id) return t;
+    const remaining = t.clips
+      .filter((c) => c.id !== clipId)
+      .map((c) =>
+        c.startMs >= targetEnd
+          ? { ...c, startMs: Math.max(0, c.startMs - shiftMs) }
+          : c,
+      );
+    return { ...t, clips: sortClips(remaining) };
+  });
+
+  emit({
+    ...state,
+    tracks: nextTracks,
+    selectedClipId:
+      state.selectedClipId === clipId ? null : state.selectedClipId,
+  });
+
+  return true;
+}
+
+export function rippleDeleteSelectedClip(): boolean {
+  if (!state.selectedClipId) return false;
+  return rippleDeleteClip(state.selectedClipId);
 }
 
 export function useTimelineStore(): TimelineStoreState {
