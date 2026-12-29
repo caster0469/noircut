@@ -6,6 +6,24 @@ export type TrackKind = 'video' | 'text' | 'audio' | 'bgm' | 'scene3d';
 
 export type ClipKind = TrackKind;
 
+export type MediaKind = 'video' | 'image' | 'audio';
+
+export interface MediaAsset {
+  id: string;
+  path: string;
+  name: string;
+  kind: MediaKind;
+  durationMs: number;
+  width: number | null;
+  height: number | null;
+  fps: number | null;
+  videoCodec: string | null;
+  audioCodec: string | null;
+  codec: string | null;
+  hasAudio: boolean;
+  fileSize: number | null;
+}
+
 export type Scene3DObjectType = 'mesh' | 'text3d' | 'light' | 'camera';
 
 export interface Transform {
