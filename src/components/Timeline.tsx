@@ -1096,7 +1096,11 @@ function drawTracks(
   }
 }
 
-export function Timeline() {
+export interface TimelineProps {
+  radialOpen?: boolean;
+}
+
+export function Timeline({ radialOpen = false }: TimelineProps = {}) {
   const {
     tracks,
     selectedTrackId,
@@ -1413,6 +1417,33 @@ export function Timeline() {
       window.removeEventListener('blur', handleDismiss);
     };
   }, [contextMenu]);
+
+  // Keep canvas cursor in sync when tool changes externally (e.g. radial tool wheel)
+  useEffect(() => {
+    if (dragRef.current) return;
+    setCursorStyle(tool === 'split' ? 'crosshair' : 'default');
+  }, [tool]);
+
+  // Dismiss menus and settle any active drag when the radial tool wheel opens
+  useEffect(() => {
+    if (!radialOpen) return;
+    setAddMenuOpen(false);
+    setContextMenu(null);
+    const drag = dragRef.current;
+    if (drag) {
+      dragRef.current = null;
+      snapGuideMsRef.current = null;
+      if (
+        drag.mode === 'move' ||
+        drag.mode === 'trim-left' ||
+        drag.mode === 'trim-right'
+      ) {
+        commitHistoryBatch();
+      }
+      setCursorStyle(getTimelineState().tool === 'split' ? 'crosshair' : 'default');
+      scheduleDraw();
+    }
+  }, [radialOpen, scheduleDraw]);
 
   // Global editing shortcuts (disabled while typing in inputs or dialogs are open)
   useEffect(() => {
@@ -2122,6 +2153,20 @@ export function Timeline() {
           aria-label="Timeline zoom"
           style={{ flexShrink: 0 }}
         >
+          <span
+            title="Tab長押しでラジアルツールメニューを表示"
+            style={{
+              fontFamily: 'var(--font-mono)',
+              fontSize: '10px',
+              color: 'var(--color-text-muted)',
+              letterSpacing: '0.02em',
+              whiteSpace: 'nowrap',
+              padding: '0 4px',
+            }}
+          >
+            Tab: ツール
+          </span>
+          <span className="toolbar-divider" aria-hidden="true" />
           <button
             type="button"
             className="icon-button"
