@@ -4,23 +4,25 @@ import {
   useMemo,
   useRef,
   useState,
+  type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
+  type ReactNode,
   type WheelEvent as ReactWheelEvent,
 } from 'react';
 import type { Clip, Track, TrackKind } from '../types/project';
-import { showToast } from '../store/mediaStore';
 import {
   addTrack,
   beginHistoryBatch,
   commitHistoryBatch,
-  DEFAULT_FPS,
+  deleteClip,
   deleteSelectedClip,
+  duplicateClip,
   getTimelineContentEndMs,
   getTimelineState,
-  getTotalClipDurationMs,
   moveClip,
   redo,
   removeTrack,
+  rippleDeleteClip,
   rippleDeleteSelectedClip,
   selectClip,
   selectTrack,
@@ -28,7 +30,6 @@ import {
   setTool,
   setZoom,
   splitClipAtPlayhead,
-  stepPlayheadFrames,
   toggleSnap,
   toggleTrackHidden,
   toggleTrackLocked,
@@ -49,6 +50,85 @@ import {
   SplitIcon,
   VolumeIcon,
 } from './Icons';
+
+function UndoIcon({ size = 13 }: { size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.4}
+      strokeLinecap="square"
+      strokeLinejoin="miter"
+      aria-hidden="true"
+    >
+      <path d="M5.5 4L2.5 7L5.5 10" />
+      <path d="M3 7H10C11.9 7 13.5 8.6 13.5 10.5C13.5 12 12.6 13 11 13" />
+    </svg>
+  );
+}
+
+function RedoIcon({ size = 13 }: { size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.4}
+      strokeLinecap="square"
+      strokeLinejoin="miter"
+      aria-hidden="true"
+    >
+      <path d="M10.5 4L13.5 7L10.5 10" />
+      <path d="M13 7H6C4.1 7 2.5 8.6 2.5 10.5C2.5 12 3.4 13 5 13" />
+    </svg>
+  );
+}
+
+function TrashIcon({ size = 13 }: { size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.4}
+      strokeLinecap="square"
+      strokeLinejoin="miter"
+      aria-hidden="true"
+    >
+      <path d="M3 4.5H13" />
+      <path d="M6 4.5V2.8H10V4.5" />
+      <path d="M4.5 4.5L5.2 13H10.8L11.5 4.5" />
+      <path d="M7 7.2V10.6" />
+      <path d="M9 7.2V10.6" />
+    </svg>
+  );
+}
+
+function DuplicateIcon({ size = 13 }: { size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.4}
+      strokeLinecap="square"
+      strokeLinejoin="miter"
+      aria-hidden="true"
+    >
+      <rect x="5.5" y="5.5" width="8" height="8" />
+      <path d="M10.5 5.5V2.5H2.5V10.5H5.5" />
+    </svg>
+  );
+}
 
 function EyeOffIcon({ size = 11 }: { size?: number }) {
   return (
@@ -89,7 +169,7 @@ function VolumeMutedIcon({ size = 11 }: { size?: number }) {
   );
 }
 
-function RippleDeleteIcon({ size = 14 }: { size?: number }) {
+function RippleDeleteIcon({ size = 13 }: { size?: number }) {
   return (
     <svg
       width={size}
@@ -111,6 +191,90 @@ function RippleDeleteIcon({ size = 14 }: { size?: number }) {
   );
 }
 
+interface ClipContextMenuState {
+  clipId: string;
+  clipName: string;
+  trackName: string;
+  locked: boolean;
+  clientX: number;
+  clientY: number;
+  splitMs: number;
+  canSplit: boolean;
+  splitAtPlayhead: boolean;
+}
+
+interface ToolbarButtonProps {
+  id: string;
+  label: string;
+  title: string;
+  icon: ReactNode;
+  onClick: () => void;
+  active?: boolean;
+  disabled?: boolean;
+}
+
+function ToolbarButton({
+  id,
+  label,
+  title,
+  icon,
+  onClick,
+  active = false,
+  disabled = false,
+}: ToolbarButtonProps) {
+  const defaultBg = active ? 'var(--color-surface-active)' : 'transparent';
+  return (
+    <button
+      type="button"
+      id={id}
+      disabled={disabled}
+      aria-pressed={active || undefined}
+      title={title}
+      aria-label={label}
+      onClick={onClick}
+      onMouseEnter={(e) => {
+        if (!disabled && !active) {
+          e.currentTarget.style.backgroundColor = 'var(--color-surface-hover)';
+          e.currentTarget.style.color = 'var(--color-text-primary)';
+        }
+      }}
+      onMouseLeave={(e) => {
+        if (!disabled) {
+          e.currentTarget.style.backgroundColor = defaultBg;
+          e.currentTarget.style.color = active
+            ? 'var(--color-text-primary)'
+            : 'var(--color-text-secondary)';
+        }
+      }}
+      style={{
+        display: 'inline-flex',
+        alignItems: 'center',
+        gap: '4px',
+        height: '24px',
+        padding: '0 7px',
+        border: active ? 'var(--border-default)' : '1px solid transparent',
+        borderRadius: 'var(--radius-xs)',
+        backgroundColor: defaultBg,
+        color: disabled
+          ? 'var(--color-text-muted)'
+          : active
+            ? 'var(--color-text-primary)'
+            : 'var(--color-text-secondary)',
+        fontSize: 'var(--text-xs)',
+        fontWeight: active ? 600 : 500,
+        whiteSpace: 'nowrap',
+        flexShrink: 0,
+        opacity: disabled ? 0.38 : 1,
+        cursor: disabled ? 'not-allowed' : 'pointer',
+        transition: 'background-color 120ms ease, color 120ms ease',
+      }}
+    >
+      {icon}
+      <span>{label}</span>
+    </button>
+  );
+}
+
 function isEditableTarget(target: EventTarget | null): boolean {
   const el = target as HTMLElement | null;
   return Boolean(
@@ -120,18 +284,6 @@ function isEditableTarget(target: EventTarget | null): boolean {
         el.tagName === 'SELECT' ||
         el.isContentEditable),
   );
-}
-
-function isPreviewPlaying(): boolean {
-  const btn = document.getElementById('btn-transport-play');
-  return btn?.getAttribute('aria-pressed') === 'true';
-}
-
-function pausePreviewIfPlaying(): void {
-  const btn = document.getElementById('btn-transport-play');
-  if (btn && btn.getAttribute('aria-pressed') === 'true') {
-    btn.click();
-  }
 }
 
 const BASE_PX_PER_SECOND = 60;
@@ -635,7 +787,7 @@ function drawTracks(
       } else {
         if (track.hidden) {
           ctx.setLineDash([3, 3]);
-          ctx.strokeStyle = 'rgba(245, 245, 245, 0.35)';
+          ctx.strokeStyle = 'rgba(245, 245, 245, 0.45)';
         } else {
           ctx.strokeStyle = 'rgba(0, 0, 0, 0.5)';
         }
@@ -656,7 +808,7 @@ function drawTracks(
         ctx.fillRect(clipX + clipW - 3, clipY + clipH / 2 - 5, 1, 10);
       }
 
-      // Clip name label + optional muted badge / duration
+      // Clip name label + optional state badges / duration
       if (clipW >= 24) {
         ctx.beginPath();
         ctx.rect(clipX + 6, clipY, Math.max(0, clipW - 12), clipH);
@@ -672,25 +824,32 @@ function drawTracks(
         const labelEndX = clipX + 6 + ctx.measureText(labelText).width;
         let rightEdge = clipX + clipW - 6;
 
-        if (track.muted && clipW >= 44) {
+        const drawBadge = (badgeText: string) => {
+          if (clipW < 44) return;
           ctx.font = `600 9px ${palette.fontMono}`;
-          const badgeText = 'M';
           const badgeW = 13;
           const badgeH = 13;
           const badgeX = rightEdge - badgeW;
           const badgeY = clipY + (clipH - badgeH) / 2;
           if (badgeX > labelEndX + 4) {
-            ctx.fillStyle = 'rgba(10, 10, 10, 0.72)';
+            ctx.fillStyle = 'rgba(10, 10, 10, 0.8)';
             ctx.fillRect(badgeX, badgeY, badgeW, badgeH);
-            ctx.strokeStyle = 'rgba(245, 245, 245, 0.5)';
+            ctx.strokeStyle = 'rgba(245, 245, 245, 0.55)';
             ctx.lineWidth = 1;
             ctx.strokeRect(badgeX + 0.5, badgeY + 0.5, badgeW - 1, badgeH - 1);
             ctx.fillStyle = palette.textPrimary;
             ctx.textAlign = 'center';
             ctx.fillText(badgeText, badgeX + badgeW / 2, clipY + clipH / 2 + 0.5);
             ctx.textAlign = 'left';
-            rightEdge = badgeX - 6;
+            rightEdge = badgeX - 4;
           }
+        };
+
+        if (track.locked) {
+          drawBadge('L');
+        }
+        if (track.muted) {
+          drawBadge('M');
         }
 
         if (clipW >= 110) {
@@ -746,14 +905,19 @@ export function Timeline() {
     zoom,
     snapEnabled,
     tool,
+    canUndo,
+    canRedo,
   } = useTimelineStore();
 
   const [addMenuOpen, setAddMenuOpen] = useState(false);
+  const [contextMenu, setContextMenu] = useState<ClipContextMenuState | null>(
+    null,
+  );
   const [viewport, setViewport] = useState({ width: 0, height: 0 });
   const [cursorStyle, setCursorStyle] = useState<string>('default');
-  const [shuttleRate, setShuttleRate] = useState(0);
 
   const addMenuRef = useRef<HTMLDivElement>(null);
+  const contextMenuRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const trackHeadersScrollRef = useRef<HTMLDivElement>(null);
   const rulerWrapRef = useRef<HTMLDivElement>(null);
@@ -765,19 +929,13 @@ export function Timeline() {
   const dragRef = useRef<DragSession | null>(null);
   const snapGuideMsRef = useRef<number | null>(null);
   const rafRef = useRef<number | null>(null);
-  const shuttleRateRef = useRef(0);
-  const shuttleLastTickRef = useRef<number | null>(null);
 
   const selectedClipTrack = useMemo(() => {
     if (!selectedClipId) return null;
     return tracks.find((t) => t.clips.some((c) => c.id === selectedClipId)) ?? null;
   }, [tracks, selectedClipId]);
-  const canRippleDelete = selectedClipId !== null && !selectedClipTrack?.locked;
-
-  const updateShuttleRate = useCallback((nextRate: number) => {
-    shuttleRateRef.current = nextRate;
-    setShuttleRate(nextRate);
-  }, []);
+  const canEditSelectedClip =
+    selectedClipId !== null && !selectedClipTrack?.locked;
 
   const pxPerSec = BASE_PX_PER_SECOND * zoom;
   const totalClipCount = useMemo(
@@ -889,53 +1047,6 @@ export function Timeline() {
     };
   }, []);
 
-  // J/L shuttle playback clock synced to timelineStore.playheadMs
-  useEffect(() => {
-    if (shuttleRate === 0) {
-      shuttleLastTickRef.current = null;
-      return;
-    }
-
-    let rafId = 0;
-    const tick = (now: number) => {
-      if (isPreviewPlaying()) {
-        updateShuttleRate(0);
-        return;
-      }
-
-      if (shuttleLastTickRef.current === null) {
-        shuttleLastTickRef.current = now;
-      } else {
-        const dt = Math.min(now - shuttleLastTickRef.current, 250);
-        shuttleLastTickRef.current = now;
-        const current = getTimelineState();
-        const limit = getTotalClipDurationMs(current.tracks);
-        if (limit <= 0) {
-          updateShuttleRate(0);
-          return;
-        }
-        const rate = shuttleRateRef.current;
-        const nextMs = current.playheadMs + dt * rate;
-        if (rate < 0 && nextMs <= 0) {
-          setPlayheadMs(0);
-          updateShuttleRate(0);
-          return;
-        }
-        if (rate > 0 && nextMs >= limit) {
-          setPlayheadMs(limit);
-          updateShuttleRate(0);
-          return;
-        }
-        setPlayheadMs(nextMs);
-      }
-
-      rafId = window.requestAnimationFrame(tick);
-    };
-
-    rafId = window.requestAnimationFrame(tick);
-    return () => window.cancelAnimationFrame(rafId);
-  }, [shuttleRate, updateShuttleRate]);
-
   // Close add-track dropdown on outside click
   useEffect(() => {
     if (!addMenuOpen) return;
@@ -951,29 +1062,29 @@ export function Timeline() {
     return () => window.removeEventListener('pointerdown', handlePointerDown);
   }, [addMenuOpen]);
 
-  // Capture-phase Space guard: stop J/L shuttle before PreviewMonitor toggles normal play
+  // Close clip context menu on outside click, resize, or blur
   useEffect(() => {
-    const handleSpaceCapture = (e: KeyboardEvent) => {
-      if (e.code !== 'Space' && e.key !== ' ') return;
-      if (e.ctrlKey || e.metaKey || e.altKey) return;
-      if (isEditableTarget(e.target)) return;
-      if (document.querySelector('[role="dialog"]')) return;
-
-      if (shuttleRateRef.current !== 0) {
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        updateShuttleRate(0);
+    if (!contextMenu) return;
+    const handlePointerDown = (e: PointerEvent) => {
+      if (
+        contextMenuRef.current &&
+        !contextMenuRef.current.contains(e.target as Node)
+      ) {
+        setContextMenu(null);
       }
     };
+    const handleDismiss = () => setContextMenu(null);
+    window.addEventListener('pointerdown', handlePointerDown);
+    window.addEventListener('resize', handleDismiss);
+    window.addEventListener('blur', handleDismiss);
+    return () => {
+      window.removeEventListener('pointerdown', handlePointerDown);
+      window.removeEventListener('resize', handleDismiss);
+      window.removeEventListener('blur', handleDismiss);
+    };
+  }, [contextMenu]);
 
-    window.addEventListener('keydown', handleSpaceCapture, { capture: true });
-    return () =>
-      window.removeEventListener('keydown', handleSpaceCapture, {
-        capture: true,
-      });
-  }, [updateShuttleRate]);
-
-  // Global keyboard shortcuts (Undo/Redo, S, Delete/Ripple Delete, J/K/L, ArrowLeft/Right, Escape)
+  // Minimal global shortcuts: Ctrl+Z / Ctrl+Shift+Z / Delete (Space play/pause is in PreviewMonitor)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (isEditableTarget(e.target)) return;
@@ -986,15 +1097,21 @@ export function Timeline() {
           e.preventDefault();
           dragRef.current = null;
           snapGuideMsRef.current = null;
-          setCursorStyle(getTimelineState().tool === 'split' ? 'crosshair' : 'default');
+          setContextMenu(null);
+          setCursorStyle(
+            getTimelineState().tool === 'split' ? 'crosshair' : 'default',
+          );
           undo();
           return;
         }
-        if ((keyLower === 'z' && e.shiftKey) || (keyLower === 'y' && !e.shiftKey)) {
+        if (keyLower === 'z' && e.shiftKey) {
           e.preventDefault();
           dragRef.current = null;
           snapGuideMsRef.current = null;
-          setCursorStyle(getTimelineState().tool === 'split' ? 'crosshair' : 'default');
+          setContextMenu(null);
+          setCursorStyle(
+            getTimelineState().tool === 'split' ? 'crosshair' : 'default',
+          );
           redo();
           return;
         }
@@ -1005,105 +1122,25 @@ export function Timeline() {
 
       if (e.key === 'Escape') {
         setAddMenuOpen(false);
+        setContextMenu(null);
         if (getTimelineState().tool === 'split') {
           setTool('select');
         }
         return;
       }
 
-      if (e.key === 'Delete' || e.key === 'Backspace') {
+      if (e.key === 'Delete' && !e.shiftKey) {
         if (getTimelineState().selectedClipId) {
           e.preventDefault();
-          if (e.shiftKey) {
-            rippleDeleteSelectedClip();
-          } else {
-            deleteSelectedClip();
-          }
+          setContextMenu(null);
+          deleteSelectedClip();
         }
-        return;
-      }
-
-      if (e.shiftKey) return;
-
-      if (keyLower === 's') {
-        e.preventDefault();
-        const current = getTimelineState();
-        const targetTrack = current.selectedClipId
-          ? current.tracks.find((t) =>
-              t.clips.some((c) => c.id === current.selectedClipId),
-            )
-          : undefined;
-        if (targetTrack?.locked) {
-          splitClipAtPlayhead();
-          return;
-        }
-        const didSplit = splitClipAtPlayhead();
-        if (!didSplit) {
-          showToast('分割するには再生ヘッド上のクリップを選択してください', 'info');
-        }
-        return;
-      }
-
-      if (keyLower === 'k') {
-        e.preventDefault();
-        updateShuttleRate(0);
-        pausePreviewIfPlaying();
-        return;
-      }
-
-      if (keyLower === 'j') {
-        e.preventDefault();
-        const current = getTimelineState();
-        const limit = getTotalClipDurationMs(current.tracks);
-        if (limit <= 0) return;
-        pausePreviewIfPlaying();
-        if (current.playheadMs <= 0) {
-          setPlayheadMs(limit);
-        }
-        const prev = shuttleRateRef.current;
-        const next = prev >= 0 ? -1 : prev === -1 ? -2 : -4;
-        shuttleLastTickRef.current = null;
-        updateShuttleRate(next);
-        return;
-      }
-
-      if (keyLower === 'l') {
-        e.preventDefault();
-        const current = getTimelineState();
-        const limit = getTotalClipDurationMs(current.tracks);
-        if (limit <= 0) return;
-        const wasPreviewPlaying = isPreviewPlaying();
-        pausePreviewIfPlaying();
-        if (current.playheadMs >= limit) {
-          setPlayheadMs(0);
-        }
-        const prev = shuttleRateRef.current;
-        const next =
-          prev === 0 && wasPreviewPlaying
-            ? 2
-            : prev <= 0
-              ? 1
-              : prev === 1
-                ? 2
-                : 4;
-        shuttleLastTickRef.current = null;
-        updateShuttleRate(next);
-        return;
-      }
-
-      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
-        const targetEl = e.target as HTMLElement | null;
-        if (targetEl?.id === 'preview-seek-bar') return;
-        e.preventDefault();
-        updateShuttleRate(0);
-        pausePreviewIfPlaying();
-        stepPlayheadFrames(e.key === 'ArrowLeft' ? -1 : 1, DEFAULT_FPS);
       }
     };
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [updateShuttleRate]);
+  }, []);
 
   // Window pointermove/pointerup for smooth drag/trim/scrub
   useEffect(() => {
@@ -1227,6 +1264,7 @@ export function Timeline() {
     if (trackHeadersScrollRef.current) {
       trackHeadersScrollRef.current.scrollTop = scrollEl.scrollTop;
     }
+    setContextMenu(null);
     scheduleDraw();
   };
 
@@ -1248,6 +1286,7 @@ export function Timeline() {
     if (e.button !== 0) return;
     const rulerCanvas = rulerCanvasRef.current;
     if (!rulerCanvas) return;
+    setContextMenu(null);
     const rect = rulerCanvas.getBoundingClientRect();
     const current = getTimelineState();
     const currentPxPerSec = BASE_PX_PER_SECOND * current.zoom;
@@ -1256,7 +1295,6 @@ export function Timeline() {
       ((e.clientX - rect.left + scrollPosRef.current.left) / currentPxPerSec) *
         1000,
     );
-    updateShuttleRate(0);
     setPlayheadMs(timeMs);
     dragRef.current = { mode: 'scrub' };
     scheduleDraw();
@@ -1314,6 +1352,9 @@ export function Timeline() {
     const canvas = tracksCanvasRef.current;
     if (!canvas) return;
 
+    setContextMenu(null);
+    setAddMenuOpen(false);
+
     const current = getTimelineState();
     const currentPxPerSec = BASE_PX_PER_SECOND * current.zoom;
     const currentRowHeight =
@@ -1336,7 +1377,6 @@ export function Timeline() {
         setPlayheadMs(hit.timeMs);
         splitClipAtPlayhead(hit.clip.id, hit.timeMs);
       } else {
-        updateShuttleRate(0);
         setPlayheadMs(hit.timeMs);
         if (hit.track) {
           selectTrack(hit.track.id);
@@ -1375,9 +1415,61 @@ export function Timeline() {
     if (hit.track) {
       selectTrack(hit.track.id);
     }
-    updateShuttleRate(0);
     setPlayheadMs(hit.timeMs);
     dragRef.current = { mode: 'scrub' };
+  };
+
+  const handleTracksContextMenu = (e: ReactMouseEvent<HTMLCanvasElement>) => {
+    e.preventDefault();
+    const canvas = tracksCanvasRef.current;
+    if (!canvas) return;
+
+    setAddMenuOpen(false);
+
+    const current = getTimelineState();
+    const currentPxPerSec = BASE_PX_PER_SECOND * current.zoom;
+    const currentRowHeight =
+      paletteRef.current?.trackRowHeight ?? DEFAULT_TRACK_ROW_HEIGHT;
+
+    const hit = hitTestTrackCanvas(
+      current.tracks,
+      e.clientX,
+      e.clientY,
+      canvas.getBoundingClientRect(),
+      scrollPosRef.current.left,
+      scrollPosRef.current.top,
+      currentPxPerSec,
+      currentRowHeight,
+    );
+
+    if (!hit.clip || !hit.track) {
+      setContextMenu(null);
+      return;
+    }
+
+    selectClip(hit.clip.id);
+
+    const clipEnd = hit.clip.startMs + hit.clip.durationMs;
+    const playheadInside =
+      current.playheadMs > hit.clip.startMs + 10 &&
+      current.playheadMs < clipEnd - 10;
+    const splitMs = playheadInside ? current.playheadMs : hit.timeMs;
+    const canSplit =
+      !hit.track.locked &&
+      splitMs > hit.clip.startMs + 10 &&
+      splitMs < clipEnd - 10;
+
+    setContextMenu({
+      clipId: hit.clip.id,
+      clipName: hit.clip.name,
+      trackName: hit.track.name,
+      locked: hit.track.locked,
+      clientX: e.clientX,
+      clientY: e.clientY,
+      splitMs,
+      canSplit,
+      splitAtPlayhead: playheadInside,
+    });
   };
 
   const handleSplitButtonClick = () => {
@@ -1396,63 +1488,135 @@ export function Timeline() {
     setAddMenuOpen(false);
   };
 
+  const handleContextAction = (action: () => void) => {
+    setContextMenu(null);
+    action();
+  };
+
+  const menuWidth = 176;
+  const menuHeight = 168;
+  const contextMenuLeft = contextMenu
+    ? Math.max(8, Math.min(contextMenu.clientX, window.innerWidth - menuWidth - 8))
+    : 0;
+  const contextMenuTop = contextMenu
+    ? Math.max(8, Math.min(contextMenu.clientY, window.innerHeight - menuHeight - 8))
+    : 0;
+
   return (
     <section className="timeline" aria-label="Timeline">
-      <div className="timeline-toolbar">
-        <div className="toolbar-group" aria-label="Timeline tools">
-          <button
-            type="button"
-            className="icon-button"
+      <div className="timeline-toolbar" style={{ gap: 'var(--space-2)' }}>
+        <div
+          className="toolbar-group"
+          aria-label="Timeline tools"
+          style={{
+            minWidth: 0,
+            overflowX: 'auto',
+            overflowY: 'hidden',
+            gap: '2px',
+          }}
+        >
+          <ToolbarButton
+            id="btn-timeline-undo"
+            label="元に戻す"
+            title={
+              canUndo
+                ? '元に戻す (Ctrl+Z)'
+                : '元に戻せる操作はありません (Ctrl+Z)'
+            }
+            icon={<UndoIcon size={13} />}
+            disabled={!canUndo}
+            onClick={() => {
+              dragRef.current = null;
+              snapGuideMsRef.current = null;
+              setContextMenu(null);
+              undo();
+            }}
+          />
+          <ToolbarButton
+            id="btn-timeline-redo"
+            label="やり直し"
+            title={
+              canRedo
+                ? 'やり直し (Ctrl+Shift+Z)'
+                : 'やり直せる操作はありません (Ctrl+Shift+Z)'
+            }
+            icon={<RedoIcon size={13} />}
+            disabled={!canRedo}
+            onClick={() => {
+              dragRef.current = null;
+              snapGuideMsRef.current = null;
+              setContextMenu(null);
+              redo();
+            }}
+          />
+          <span className="toolbar-divider" aria-hidden="true" />
+          <ToolbarButton
             id="btn-tool-select"
-            aria-pressed={tool === 'select'}
-            title="選択ツール"
-            aria-label="Select tool"
+            label="選択"
+            title="選択・移動・トリムツール"
+            icon={<CursorIcon size={13} />}
+            active={tool === 'select'}
             onClick={() => setTool('select')}
-          >
-            <CursorIcon size={14} />
-          </button>
-          <button
-            type="button"
-            className="icon-button"
+          />
+          <ToolbarButton
             id="btn-tool-split"
-            aria-pressed={tool === 'split'}
-            title="再生ヘッド位置で分割 (S)"
-            aria-label="Split at playhead"
+            label="分割"
+            title={
+              tool === 'split'
+                ? '分割モード中: クリップをクリックして分割（もう一度押して終了）'
+                : '選択クリップを再生ヘッドで分割／クリック分割モード切替'
+            }
+            icon={<SplitIcon size={13} />}
+            active={tool === 'split'}
             onClick={handleSplitButtonClick}
-          >
-            <SplitIcon size={14} />
-          </button>
-          <button
-            type="button"
-            className="icon-button"
+          />
+          <ToolbarButton
+            id="btn-tool-delete"
+            label="削除"
+            title={
+              canEditSelectedClip
+                ? '選択クリップを削除 (Delete)'
+                : selectedClipTrack?.locked
+                  ? `${selectedClipTrack.name} はロック中のため削除できません`
+                  : '削除するクリップを選択してください'
+            }
+            icon={<TrashIcon size={13} />}
+            disabled={!canEditSelectedClip}
+            onClick={() => {
+              deleteSelectedClip();
+            }}
+          />
+          <ToolbarButton
             id="btn-tool-ripple-delete"
-            disabled={!canRippleDelete}
-            title="リップル削除 (Shift+Delete)"
-            aria-label="Ripple delete selected clip"
+            label="詰めて削除"
+            title={
+              canEditSelectedClip
+                ? '選択クリップを削除して後ろを詰める（リップル削除）'
+                : selectedClipTrack?.locked
+                  ? `${selectedClipTrack.name} はロック中のため削除できません`
+                  : '詰めて削除するクリップを選択してください'
+            }
+            icon={<RippleDeleteIcon size={13} />}
+            disabled={!canEditSelectedClip}
             onClick={() => {
               rippleDeleteSelectedClip();
             }}
-            style={{
-              opacity: canRippleDelete ? 1 : 0.35,
-              cursor: canRippleDelete ? 'pointer' : 'default',
-            }}
-          >
-            <RippleDeleteIcon size={14} />
-          </button>
+          />
           <span className="toolbar-divider" aria-hidden="true" />
-          <button
-            type="button"
-            className="icon-button"
+          <ToolbarButton
             id="btn-tool-snap"
-            aria-pressed={snapEnabled}
-            title={snapEnabled ? 'スナップ ON' : 'スナップ OFF'}
-            aria-label="Toggle snapping"
+            label="スナップ"
+            title={
+              snapEnabled
+                ? 'スナップ ON（クリックでOFF）'
+                : 'スナップ OFF（クリックでON）'
+            }
+            icon={<MagnetIcon size={13} />}
+            active={snapEnabled}
             onClick={toggleSnap}
-          >
-            <MagnetIcon size={14} />
-          </button>
+          />
           <span className="toolbar-divider" aria-hidden="true" />
-          <div ref={addMenuRef} style={{ position: 'relative' }}>
+          <div ref={addMenuRef} style={{ position: 'relative', flexShrink: 0 }}>
             <button
               type="button"
               id="btn-track-add"
@@ -1473,6 +1637,7 @@ export function Timeline() {
                 color: 'var(--color-text-primary)',
                 fontSize: 'var(--text-xs)',
                 fontWeight: 500,
+                whiteSpace: 'nowrap',
               }}
             >
               <span>＋ トラック追加</span>
@@ -1537,31 +1702,13 @@ export function Timeline() {
               </div>
             )}
           </div>
-          {shuttleRate !== 0 && (
-            <span
-              role="status"
-              aria-live="polite"
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                height: '20px',
-                marginLeft: 'var(--space-2)',
-                padding: '0 6px',
-                border: 'var(--border-subtle)',
-                borderRadius: 'var(--radius-xs)',
-                backgroundColor: 'var(--color-bg)',
-                color: 'var(--color-text-primary)',
-                fontFamily: 'var(--font-mono)',
-                fontSize: '10px',
-                fontVariantNumeric: 'tabular-nums',
-              }}
-            >
-              {shuttleRate < 0 ? `◀ ${Math.abs(shuttleRate)}×` : `▶ ${shuttleRate}×`}
-            </span>
-          )}
         </div>
 
-        <div className="toolbar-group" aria-label="Timeline zoom">
+        <div
+          className="toolbar-group"
+          aria-label="Timeline zoom"
+          style={{ flexShrink: 0 }}
+        >
           <button
             type="button"
             className="icon-button"
@@ -1619,13 +1766,18 @@ export function Timeline() {
                   style={{
                     backgroundColor: isSelected
                       ? 'var(--color-surface-active)'
-                      : 'transparent',
+                      : track.locked
+                        ? 'rgba(255, 255, 255, 0.02)'
+                        : 'transparent',
                     cursor: 'pointer',
                   }}
                 >
                   <span
                     className="track-color-bar"
-                    style={{ backgroundColor: color }}
+                    style={{
+                      backgroundColor: color,
+                      opacity: track.hidden ? 0.35 : track.locked ? 0.6 : 1,
+                    }}
                     aria-hidden="true"
                   />
                   <div
@@ -1638,13 +1790,19 @@ export function Timeline() {
                     >
                       <span
                         className="track-kind-dot"
-                        style={{ backgroundColor: color }}
+                        style={{
+                          backgroundColor: color,
+                          opacity: track.hidden ? 0.35 : 1,
+                        }}
                         aria-hidden="true"
                       />
                       <span
                         className="track-id"
                         style={{
-                          opacity: track.hidden ? 0.45 : track.muted ? 0.65 : 1,
+                          opacity: track.hidden ? 0.42 : track.muted ? 0.65 : 1,
+                          textDecoration: track.hidden
+                            ? 'line-through'
+                            : 'none',
                           overflow: 'hidden',
                           textOverflow: 'ellipsis',
                           whiteSpace: 'nowrap',
@@ -1653,7 +1811,10 @@ export function Timeline() {
                         {track.name}
                       </span>
                     </div>
-                    <div className="track-actions" style={{ gap: '1px', flexShrink: 0 }}>
+                    <div
+                      className="track-actions"
+                      style={{ gap: '1px', flexShrink: 0 }}
+                    >
                       <button
                         type="button"
                         className="track-action-button"
@@ -1669,14 +1830,18 @@ export function Timeline() {
                           toggleTrackHidden(track.id);
                         }}
                         style={{
+                          boxSizing: 'border-box',
                           width: '17px',
                           height: '17px',
                           color: track.hidden
                             ? 'var(--color-text-primary)'
                             : undefined,
                           backgroundColor: track.hidden
-                            ? 'var(--color-surface-hover)'
+                            ? 'var(--color-surface-active)'
                             : undefined,
+                          border: track.hidden
+                            ? '1px solid var(--color-text-secondary)'
+                            : '1px solid transparent',
                         }}
                       >
                         {track.hidden ? (
@@ -1700,14 +1865,18 @@ export function Timeline() {
                           toggleTrackMuted(track.id);
                         }}
                         style={{
+                          boxSizing: 'border-box',
                           width: '17px',
                           height: '17px',
                           color: track.muted
                             ? 'var(--color-text-primary)'
                             : undefined,
                           backgroundColor: track.muted
-                            ? 'var(--color-surface-hover)'
+                            ? 'var(--color-surface-active)'
                             : undefined,
+                          border: track.muted
+                            ? '1px solid var(--color-text-secondary)'
+                            : '1px solid transparent',
                         }}
                       >
                         {track.muted ? (
@@ -1721,8 +1890,8 @@ export function Timeline() {
                         className="track-action-button"
                         title={
                           track.locked
-                            ? `${track.name} のロック解除`
-                            : `${track.name} をロック`
+                            ? `${track.name} のロック解除（現在: 編集無効）`
+                            : `${track.name} をロック（編集を無効化）`
                         }
                         aria-label={`Lock ${track.name}`}
                         aria-pressed={track.locked}
@@ -1731,14 +1900,18 @@ export function Timeline() {
                           toggleTrackLocked(track.id);
                         }}
                         style={{
+                          boxSizing: 'border-box',
                           width: '17px',
                           height: '17px',
                           color: track.locked
-                            ? 'var(--color-text-primary)'
+                            ? 'var(--color-action-fg)'
                             : undefined,
                           backgroundColor: track.locked
-                            ? 'var(--color-surface-hover)'
+                            ? 'var(--color-action-bg)'
                             : undefined,
+                          border: track.locked
+                            ? '1px solid var(--color-action-bg)'
+                            : '1px solid transparent',
                         }}
                       >
                         <LockIcon size={11} />
@@ -1758,11 +1931,12 @@ export function Timeline() {
                           removeTrack(track.id);
                         }}
                         style={{
+                          boxSizing: 'border-box',
                           width: '17px',
                           height: '17px',
                           fontSize: '12px',
                           lineHeight: 1,
-                          opacity: track.locked ? 0.3 : 1,
+                          opacity: track.locked ? 0.25 : 1,
                           cursor: track.locked ? 'not-allowed' : 'pointer',
                         }}
                       >
@@ -1825,6 +1999,7 @@ export function Timeline() {
                   aria-label="Timeline canvas"
                   onPointerMove={handleTracksPointerMove}
                   onPointerDown={handleTracksPointerDown}
+                  onContextMenu={handleTracksContextMenu}
                   onPointerLeave={() => {
                     if (!dragRef.current) setCursorStyle('default');
                   }}
@@ -1859,6 +2034,230 @@ export function Timeline() {
           </div>
         </div>
       </div>
+
+      {contextMenu && (
+        <div
+          ref={contextMenuRef}
+          id="clip-context-menu"
+          role="menu"
+          aria-label="クリップ操作メニュー"
+          onContextMenu={(e) => e.preventDefault()}
+          style={{
+            position: 'fixed',
+            top: `${contextMenuTop}px`,
+            left: `${contextMenuLeft}px`,
+            zIndex: 1000,
+            width: `${menuWidth}px`,
+            padding: '4px',
+            border: 'var(--border-default)',
+            borderRadius: 'var(--radius-xs)',
+            backgroundColor: 'var(--color-panel-elevated)',
+            color: 'var(--color-text-primary)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '1px',
+            userSelect: 'none',
+          }}
+        >
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '6px',
+              padding: '4px 8px 6px',
+              marginBottom: '2px',
+              borderBottom: 'var(--border-subtle)',
+              fontSize: '10px',
+              fontFamily: 'var(--font-mono)',
+              color: 'var(--color-text-secondary)',
+            }}
+          >
+            <span
+              style={{
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              }}
+              title={contextMenu.clipName}
+            >
+              {contextMenu.clipName}
+            </span>
+            {contextMenu.locked && (
+              <span
+                style={{
+                  flexShrink: 0,
+                  padding: '0 4px',
+                  border: 'var(--border-default)',
+                  color: 'var(--color-text-primary)',
+                  fontSize: '9px',
+                  lineHeight: '14px',
+                }}
+              >
+                LOCK
+              </span>
+            )}
+          </div>
+
+          {(
+            [
+              {
+                id: 'ctx-clip-split',
+                label: '分割',
+                icon: <SplitIcon size={13} />,
+                disabled: !contextMenu.canSplit,
+                title: contextMenu.locked
+                  ? `${contextMenu.trackName} はロック中のため分割できません`
+                  : !contextMenu.canSplit
+                    ? 'クリップの端に近いため分割できません'
+                    : contextMenu.splitAtPlayhead
+                      ? '再生ヘッド位置で分割'
+                      : '右クリック位置で分割',
+                onClick: () =>
+                  handleContextAction(() => {
+                    splitClipAtPlayhead(
+                      contextMenu.clipId,
+                      contextMenu.splitMs,
+                    );
+                  }),
+              },
+              {
+                id: 'ctx-clip-duplicate',
+                label: '複製',
+                icon: <DuplicateIcon size={13} />,
+                disabled: contextMenu.locked,
+                title: contextMenu.locked
+                  ? `${contextMenu.trackName} はロック中のため複製できません`
+                  : '同じトラックにクリップを複製',
+                onClick: () =>
+                  handleContextAction(() => {
+                    duplicateClip(contextMenu.clipId);
+                  }),
+              },
+            ] as const
+          ).map((item) => (
+            <button
+              key={item.id}
+              id={item.id}
+              type="button"
+              role="menuitem"
+              disabled={item.disabled}
+              title={item.title}
+              onClick={item.onClick}
+              onMouseEnter={(e) => {
+                if (!item.disabled) {
+                  e.currentTarget.style.backgroundColor =
+                    'var(--color-surface-hover)';
+                }
+              }}
+              onMouseLeave={(e) => {
+                e.currentTarget.style.backgroundColor = 'transparent';
+              }}
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '8px',
+                width: '100%',
+                height: '28px',
+                padding: '0 8px',
+                borderRadius: 'var(--radius-xs)',
+                backgroundColor: 'transparent',
+                color: item.disabled
+                  ? 'var(--color-text-muted)'
+                  : 'var(--color-text-primary)',
+                fontSize: 'var(--text-xs)',
+                fontWeight: 500,
+                textAlign: 'left',
+                opacity: item.disabled ? 0.45 : 1,
+                cursor: item.disabled ? 'not-allowed' : 'pointer',
+              }}
+            >
+              {item.icon}
+              <span>{item.label}</span>
+            </button>
+          ))}
+
+          <div
+            aria-hidden="true"
+            style={{
+              height: '1px',
+              margin: '3px 4px',
+              backgroundColor: 'var(--color-border)',
+            }}
+          />
+
+          {(
+            [
+              {
+                id: 'ctx-clip-delete',
+                label: '削除',
+                icon: <TrashIcon size={13} />,
+                disabled: contextMenu.locked,
+                title: contextMenu.locked
+                  ? `${contextMenu.trackName} はロック中のため削除できません`
+                  : 'クリップを削除 (Delete)',
+                onClick: () =>
+                  handleContextAction(() => {
+                    deleteClip(contextMenu.clipId);
+                  }),
+              },
+              {
+                id: 'ctx-clip-ripple-delete',
+                label: '詰めて削除',
+                icon: <RippleDeleteIcon size={13} />,
+                disabled: contextMenu.locked,
+                title: contextMenu.locked
+                  ? `${contextMenu.trackName} はロック中のため削除できません`
+                  : '削除して後ろのクリップを詰める',
+                onClick: () =>
+                  handleContextAction(() => {
+                    rippleDeleteClip(contextMenu.clipId);
+                  }),
+              },
+            ] as const
+          ).map((item) => (
+            <button
+              key={item.id}
+              id={item.id}
+              type="button"
+              role="menuitem"
+              disabled={item.disabled}
+              title={item.title}
+              onClick={item.onClick}
+              onMouseEnter={(e) => {
+                if (!item.disabled) {
+                  e.currentTarget.style.backgroundColor =
+                    'var(--color-surface-hover)';
+                }
+              }}
+              onMouseLeave={(e) => {
+                e.currentTarget.style.backgroundColor = 'transparent';
+              }}
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '8px',
+                width: '100%',
+                height: '28px',
+                padding: '0 8px',
+                borderRadius: 'var(--radius-xs)',
+                backgroundColor: 'transparent',
+                color: item.disabled
+                  ? 'var(--color-text-muted)'
+                  : 'var(--color-text-primary)',
+                fontSize: 'var(--text-xs)',
+                fontWeight: 500,
+                textAlign: 'left',
+                opacity: item.disabled ? 0.45 : 1,
+                cursor: item.disabled ? 'not-allowed' : 'pointer',
+              }}
+            >
+              {item.icon}
+              <span>{item.label}</span>
+            </button>
+          ))}
+        </div>
+      )}
     </section>
   );
 }

@@ -419,40 +419,111 @@ export function TopBar({ projectName }: TopBarProps) {
             aria-hidden="true"
             style={{ marginLeft: 'var(--space-2)' }}
           />
-          <button
-            type="button"
-            className="icon-button"
-            id="btn-history-undo"
-            disabled={!canUndo}
-            title="元に戻す (Ctrl+Z)"
-            aria-label="Undo"
-            onClick={() => {
-              undo();
-            }}
+          <div
+            role="group"
+            aria-label="編集履歴"
             style={{
-              opacity: canUndo ? 1 : 0.3,
-              cursor: canUndo ? 'pointer' : 'default',
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '4px',
+              marginLeft: 'var(--space-1)',
             }}
           >
-            <UndoIcon size={13} />
-          </button>
-          <button
-            type="button"
-            className="icon-button"
-            id="btn-history-redo"
-            disabled={!canRedo}
-            title="やり直す (Ctrl+Shift+Z / Ctrl+Y)"
-            aria-label="Redo"
-            onClick={() => {
-              redo();
-            }}
-            style={{
-              opacity: canRedo ? 1 : 0.3,
-              cursor: canRedo ? 'pointer' : 'default',
-            }}
-          >
-            <RedoIcon size={13} />
-          </button>
+            <button
+              type="button"
+              id="btn-history-undo"
+              disabled={!canUndo}
+              title={
+                canUndo
+                  ? '元に戻す (Ctrl+Z)'
+                  : '元に戻せる操作はありません (Ctrl+Z)'
+              }
+              aria-label="元に戻す"
+              onClick={() => {
+                undo();
+              }}
+              onMouseEnter={(e) => {
+                if (canUndo) {
+                  e.currentTarget.style.backgroundColor =
+                    'var(--color-surface-hover)';
+                }
+              }}
+              onMouseLeave={(e) => {
+                e.currentTarget.style.backgroundColor = 'var(--color-bg)';
+              }}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '5px',
+                height: '26px',
+                padding: '0 8px',
+                border: canUndo
+                  ? 'var(--border-default)'
+                  : 'var(--border-subtle)',
+                borderRadius: 'var(--radius-xs)',
+                backgroundColor: 'var(--color-bg)',
+                color: canUndo
+                  ? 'var(--color-text-primary)'
+                  : 'var(--color-text-muted)',
+                fontSize: 'var(--text-xs)',
+                fontWeight: 500,
+                whiteSpace: 'nowrap',
+                opacity: canUndo ? 1 : 0.45,
+                cursor: canUndo ? 'pointer' : 'not-allowed',
+                transition: 'background-color 120ms ease, color 120ms ease',
+              }}
+            >
+              <UndoIcon size={13} />
+              <span>元に戻す</span>
+            </button>
+            <button
+              type="button"
+              id="btn-history-redo"
+              disabled={!canRedo}
+              title={
+                canRedo
+                  ? 'やり直し (Ctrl+Shift+Z)'
+                  : 'やり直せる操作はありません (Ctrl+Shift+Z)'
+              }
+              aria-label="やり直し"
+              onClick={() => {
+                redo();
+              }}
+              onMouseEnter={(e) => {
+                if (canRedo) {
+                  e.currentTarget.style.backgroundColor =
+                    'var(--color-surface-hover)';
+                }
+              }}
+              onMouseLeave={(e) => {
+                e.currentTarget.style.backgroundColor = 'var(--color-bg)';
+              }}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '5px',
+                height: '26px',
+                padding: '0 8px',
+                border: canRedo
+                  ? 'var(--border-default)'
+                  : 'var(--border-subtle)',
+                borderRadius: 'var(--radius-xs)',
+                backgroundColor: 'var(--color-bg)',
+                color: canRedo
+                  ? 'var(--color-text-primary)'
+                  : 'var(--color-text-muted)',
+                fontSize: 'var(--text-xs)',
+                fontWeight: 500,
+                whiteSpace: 'nowrap',
+                opacity: canRedo ? 1 : 0.45,
+                cursor: canRedo ? 'pointer' : 'not-allowed',
+                transition: 'background-color 120ms ease, color 120ms ease',
+              }}
+            >
+              <RedoIcon size={13} />
+              <span>やり直し</span>
+            </button>
+          </div>
         </div>
 
         <div className="topbar-center" aria-label="Active project">
