@@ -11,21 +11,30 @@ import type { Clip, Track, TrackKind } from '../types/project';
 import { showToast } from '../store/mediaStore';
 import {
   addTrack,
+  beginHistoryBatch,
+  commitHistoryBatch,
+  DEFAULT_FPS,
   deleteSelectedClip,
   getTimelineContentEndMs,
   getTimelineState,
+  getTotalClipDurationMs,
   moveClip,
+  redo,
   removeTrack,
+  rippleDeleteSelectedClip,
   selectClip,
   selectTrack,
   setPlayheadMs,
   setTool,
   setZoom,
   splitClipAtPlayhead,
+  stepPlayheadFrames,
   toggleSnap,
   toggleTrackHidden,
   toggleTrackLocked,
+  toggleTrackMuted,
   trimClip,
+  undo,
   useTimelineStore,
   zoomIn,
   zoomOut,
@@ -38,7 +47,92 @@ import {
   MinusIcon,
   PlusIcon,
   SplitIcon,
+  VolumeIcon,
 } from './Icons';
+
+function EyeOffIcon({ size = 11 }: { size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.4}
+      strokeLinecap="square"
+      strokeLinejoin="miter"
+      aria-hidden="true"
+    >
+      <path d="M1.8 8C3.3 5.2 5.5 3.8 8 3.8C10.5 3.8 12.7 5.2 14.2 8C12.7 10.8 10.5 12.2 8 12.2C5.5 12.2 3.3 10.8 1.8 8Z" />
+      <path d="M2.5 2.5L13.5 13.5" />
+    </svg>
+  );
+}
+
+function VolumeMutedIcon({ size = 11 }: { size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.4}
+      strokeLinecap="square"
+      strokeLinejoin="miter"
+      aria-hidden="true"
+    >
+      <path d="M2.5 6H5.5L8.5 3.5V12.5L5.5 10H2.5V6Z" />
+      <path d="M11 6L14 10" />
+      <path d="M14 6L11 10" />
+    </svg>
+  );
+}
+
+function RippleDeleteIcon({ size = 14 }: { size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.4}
+      strokeLinecap="square"
+      strokeLinejoin="miter"
+      aria-hidden="true"
+    >
+      <path d="M3 3V13" />
+      <path d="M13 8H6" />
+      <path d="M8.5 5L5.5 8L8.5 11" />
+      <path d="M11 3.5L13.5 6" />
+      <path d="M13.5 3.5L11 6" />
+    </svg>
+  );
+}
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  const el = target as HTMLElement | null;
+  return Boolean(
+    el &&
+      (el.tagName === 'INPUT' ||
+        el.tagName === 'TEXTAREA' ||
+        el.tagName === 'SELECT' ||
+        el.isContentEditable),
+  );
+}
+
+function isPreviewPlaying(): boolean {
+  const btn = document.getElementById('btn-transport-play');
+  return btn?.getAttribute('aria-pressed') === 'true';
+}
+
+function pausePreviewIfPlaying(): void {
+  const btn = document.getElementById('btn-transport-play');
+  if (btn && btn.getAttribute('aria-pressed') === 'true') {
+    btn.click();
+  }
+}
 
 const BASE_PX_PER_SECOND = 60;
 const DEFAULT_TRACK_ROW_HEIGHT = 40;
@@ -470,6 +564,26 @@ function drawTracks(
       ctx.fillRect(0, rowTop, width, rowHeight);
     }
 
+    if (track.hidden) {
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.28)';
+      ctx.fillRect(0, rowTop, width, rowHeight);
+    } else if (track.locked) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, rowTop, width, rowHeight);
+      ctx.clip();
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.035)';
+      ctx.lineWidth = 1;
+      const step = 12;
+      for (let x = -rowHeight; x < width + rowHeight; x += step) {
+        ctx.beginPath();
+        ctx.moveTo(x, rowTop + rowHeight);
+        ctx.lineTo(x + rowHeight, rowTop);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
     // Track lane divider
     ctx.strokeStyle = palette.border;
     ctx.lineWidth = 1;
@@ -488,7 +602,13 @@ function drawTracks(
       if (clipX + clipW < 0 || clipX > width) continue;
 
       const isSelected = clip.id === selectedClipId;
-      const alpha = track.hidden ? 0.35 : track.locked ? 0.72 : 1;
+      const alpha = track.hidden
+        ? 0.28
+        : track.muted
+          ? 0.55
+          : track.locked
+            ? 0.68
+            : 1;
 
       ctx.save();
       ctx.globalAlpha = alpha;
@@ -501,7 +621,7 @@ function drawTracks(
       ctx.fillStyle = 'rgba(255, 255, 255, 0.06)';
       ctx.fillRect(clipX, clipY, clipW, 1);
 
-      // Clip border: 1px crisp white border when selected, subtle dark separator otherwise
+      // Clip border: 1px crisp white border when selected, dashed when hidden
       if (isSelected) {
         ctx.globalAlpha = 1;
         ctx.strokeStyle = palette.clipSelected;
@@ -513,7 +633,12 @@ function drawTracks(
           Math.max(1, Math.round(clipH) - 1),
         );
       } else {
-        ctx.strokeStyle = 'rgba(0, 0, 0, 0.5)';
+        if (track.hidden) {
+          ctx.setLineDash([3, 3]);
+          ctx.strokeStyle = 'rgba(245, 245, 245, 0.35)';
+        } else {
+          ctx.strokeStyle = 'rgba(0, 0, 0, 0.5)';
+        }
         ctx.lineWidth = 1;
         ctx.strokeRect(
           Math.floor(clipX) + 0.5,
@@ -521,6 +646,7 @@ function drawTracks(
           Math.max(1, Math.round(clipW) - 1),
           Math.max(1, Math.round(clipH) - 1),
         );
+        ctx.setLineDash([]);
       }
 
       // Trim edge ticks when selected and wide enough
@@ -530,7 +656,7 @@ function drawTracks(
         ctx.fillRect(clipX + clipW - 3, clipY + clipH / 2 - 5, 1, 10);
       }
 
-      // Clip name label
+      // Clip name label + optional muted badge / duration
       if (clipW >= 24) {
         ctx.beginPath();
         ctx.rect(clipX + 6, clipY, Math.max(0, clipW - 12), clipH);
@@ -540,14 +666,38 @@ function drawTracks(
         ctx.font = `500 11px ${palette.fontSans}`;
         ctx.textBaseline = 'middle';
         ctx.textAlign = 'left';
-        ctx.fillText(clip.name, clipX + 6, clipY + clipH / 2);
+        const labelText = clip.name;
+        ctx.fillText(labelText, clipX + 6, clipY + clipH / 2);
+
+        const labelEndX = clipX + 6 + ctx.measureText(labelText).width;
+        let rightEdge = clipX + clipW - 6;
+
+        if (track.muted && clipW >= 44) {
+          ctx.font = `600 9px ${palette.fontMono}`;
+          const badgeText = 'M';
+          const badgeW = 13;
+          const badgeH = 13;
+          const badgeX = rightEdge - badgeW;
+          const badgeY = clipY + (clipH - badgeH) / 2;
+          if (badgeX > labelEndX + 4) {
+            ctx.fillStyle = 'rgba(10, 10, 10, 0.72)';
+            ctx.fillRect(badgeX, badgeY, badgeW, badgeH);
+            ctx.strokeStyle = 'rgba(245, 245, 245, 0.5)';
+            ctx.lineWidth = 1;
+            ctx.strokeRect(badgeX + 0.5, badgeY + 0.5, badgeW - 1, badgeH - 1);
+            ctx.fillStyle = palette.textPrimary;
+            ctx.textAlign = 'center';
+            ctx.fillText(badgeText, badgeX + badgeW / 2, clipY + clipH / 2 + 0.5);
+            ctx.textAlign = 'left';
+            rightEdge = badgeX - 6;
+          }
+        }
 
         if (clipW >= 110) {
           const durationText = formatClipDuration(clip.durationMs);
           ctx.font = `10px ${palette.fontMono}`;
           const durWidth = ctx.measureText(durationText).width;
-          const labelEndX = clipX + 6 + ctx.measureText(clip.name).width;
-          const durX = clipX + clipW - 6 - durWidth;
+          const durX = rightEdge - durWidth;
           if (durX > labelEndX + 10) {
             ctx.fillStyle = 'rgba(245, 245, 245, 0.65)';
             ctx.fillText(durationText, durX, clipY + clipH / 2);
@@ -601,6 +751,7 @@ export function Timeline() {
   const [addMenuOpen, setAddMenuOpen] = useState(false);
   const [viewport, setViewport] = useState({ width: 0, height: 0 });
   const [cursorStyle, setCursorStyle] = useState<string>('default');
+  const [shuttleRate, setShuttleRate] = useState(0);
 
   const addMenuRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -614,6 +765,19 @@ export function Timeline() {
   const dragRef = useRef<DragSession | null>(null);
   const snapGuideMsRef = useRef<number | null>(null);
   const rafRef = useRef<number | null>(null);
+  const shuttleRateRef = useRef(0);
+  const shuttleLastTickRef = useRef<number | null>(null);
+
+  const selectedClipTrack = useMemo(() => {
+    if (!selectedClipId) return null;
+    return tracks.find((t) => t.clips.some((c) => c.id === selectedClipId)) ?? null;
+  }, [tracks, selectedClipId]);
+  const canRippleDelete = selectedClipId !== null && !selectedClipTrack?.locked;
+
+  const updateShuttleRate = useCallback((nextRate: number) => {
+    shuttleRateRef.current = nextRate;
+    setShuttleRate(nextRate);
+  }, []);
 
   const pxPerSec = BASE_PX_PER_SECOND * zoom;
   const totalClipCount = useMemo(
@@ -725,6 +889,53 @@ export function Timeline() {
     };
   }, []);
 
+  // J/L shuttle playback clock synced to timelineStore.playheadMs
+  useEffect(() => {
+    if (shuttleRate === 0) {
+      shuttleLastTickRef.current = null;
+      return;
+    }
+
+    let rafId = 0;
+    const tick = (now: number) => {
+      if (isPreviewPlaying()) {
+        updateShuttleRate(0);
+        return;
+      }
+
+      if (shuttleLastTickRef.current === null) {
+        shuttleLastTickRef.current = now;
+      } else {
+        const dt = Math.min(now - shuttleLastTickRef.current, 250);
+        shuttleLastTickRef.current = now;
+        const current = getTimelineState();
+        const limit = getTotalClipDurationMs(current.tracks);
+        if (limit <= 0) {
+          updateShuttleRate(0);
+          return;
+        }
+        const rate = shuttleRateRef.current;
+        const nextMs = current.playheadMs + dt * rate;
+        if (rate < 0 && nextMs <= 0) {
+          setPlayheadMs(0);
+          updateShuttleRate(0);
+          return;
+        }
+        if (rate > 0 && nextMs >= limit) {
+          setPlayheadMs(limit);
+          updateShuttleRate(0);
+          return;
+        }
+        setPlayheadMs(nextMs);
+      }
+
+      rafId = window.requestAnimationFrame(tick);
+    };
+
+    rafId = window.requestAnimationFrame(tick);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [shuttleRate, updateShuttleRate]);
+
   // Close add-track dropdown on outside click
   useEffect(() => {
     if (!addMenuOpen) return;
@@ -740,19 +951,57 @@ export function Timeline() {
     return () => window.removeEventListener('pointerdown', handlePointerDown);
   }, [addMenuOpen]);
 
-  // Global keyboard shortcuts (S: split, Delete/Backspace: delete, Escape: cancel/close)
+  // Capture-phase Space guard: stop J/L shuttle before PreviewMonitor toggles normal play
+  useEffect(() => {
+    const handleSpaceCapture = (e: KeyboardEvent) => {
+      if (e.code !== 'Space' && e.key !== ' ') return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (isEditableTarget(e.target)) return;
+      if (document.querySelector('[role="dialog"]')) return;
+
+      if (shuttleRateRef.current !== 0) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        updateShuttleRate(0);
+      }
+    };
+
+    window.addEventListener('keydown', handleSpaceCapture, { capture: true });
+    return () =>
+      window.removeEventListener('keydown', handleSpaceCapture, {
+        capture: true,
+      });
+  }, [updateShuttleRate]);
+
+  // Global keyboard shortcuts (Undo/Redo, S, Delete/Ripple Delete, J/K/L, ArrowLeft/Right, Escape)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (
-        target &&
-        (target.tagName === 'INPUT' ||
-          target.tagName === 'TEXTAREA' ||
-          target.tagName === 'SELECT' ||
-          target.isContentEditable)
-      ) {
+      if (isEditableTarget(e.target)) return;
+      if (document.querySelector('[role="dialog"]')) return;
+
+      const keyLower = e.key.toLowerCase();
+
+      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+        if (keyLower === 'z' && !e.shiftKey) {
+          e.preventDefault();
+          dragRef.current = null;
+          snapGuideMsRef.current = null;
+          setCursorStyle(getTimelineState().tool === 'split' ? 'crosshair' : 'default');
+          undo();
+          return;
+        }
+        if ((keyLower === 'z' && e.shiftKey) || (keyLower === 'y' && !e.shiftKey)) {
+          e.preventDefault();
+          dragRef.current = null;
+          snapGuideMsRef.current = null;
+          setCursorStyle(getTimelineState().tool === 'split' ? 'crosshair' : 'default');
+          redo();
+          return;
+        }
         return;
       }
+
+      if (e.altKey) return;
 
       if (e.key === 'Escape') {
         setAddMenuOpen(false);
@@ -762,10 +1011,32 @@ export function Timeline() {
         return;
       }
 
-      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.key === 'Delete' || e.key === 'Backspace') {
+        if (getTimelineState().selectedClipId) {
+          e.preventDefault();
+          if (e.shiftKey) {
+            rippleDeleteSelectedClip();
+          } else {
+            deleteSelectedClip();
+          }
+        }
+        return;
+      }
 
-      if (e.key === 's' || e.key === 'S') {
+      if (e.shiftKey) return;
+
+      if (keyLower === 's') {
         e.preventDefault();
+        const current = getTimelineState();
+        const targetTrack = current.selectedClipId
+          ? current.tracks.find((t) =>
+              t.clips.some((c) => c.id === current.selectedClipId),
+            )
+          : undefined;
+        if (targetTrack?.locked) {
+          splitClipAtPlayhead();
+          return;
+        }
         const didSplit = splitClipAtPlayhead();
         if (!didSplit) {
           showToast('分割するには再生ヘッド上のクリップを選択してください', 'info');
@@ -773,17 +1044,66 @@ export function Timeline() {
         return;
       }
 
-      if (e.key === 'Delete' || e.key === 'Backspace') {
-        if (getTimelineState().selectedClipId) {
-          e.preventDefault();
-          deleteSelectedClip();
+      if (keyLower === 'k') {
+        e.preventDefault();
+        updateShuttleRate(0);
+        pausePreviewIfPlaying();
+        return;
+      }
+
+      if (keyLower === 'j') {
+        e.preventDefault();
+        const current = getTimelineState();
+        const limit = getTotalClipDurationMs(current.tracks);
+        if (limit <= 0) return;
+        pausePreviewIfPlaying();
+        if (current.playheadMs <= 0) {
+          setPlayheadMs(limit);
         }
+        const prev = shuttleRateRef.current;
+        const next = prev >= 0 ? -1 : prev === -1 ? -2 : -4;
+        shuttleLastTickRef.current = null;
+        updateShuttleRate(next);
+        return;
+      }
+
+      if (keyLower === 'l') {
+        e.preventDefault();
+        const current = getTimelineState();
+        const limit = getTotalClipDurationMs(current.tracks);
+        if (limit <= 0) return;
+        const wasPreviewPlaying = isPreviewPlaying();
+        pausePreviewIfPlaying();
+        if (current.playheadMs >= limit) {
+          setPlayheadMs(0);
+        }
+        const prev = shuttleRateRef.current;
+        const next =
+          prev === 0 && wasPreviewPlaying
+            ? 2
+            : prev <= 0
+              ? 1
+              : prev === 1
+                ? 2
+                : 4;
+        shuttleLastTickRef.current = null;
+        updateShuttleRate(next);
+        return;
+      }
+
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+        const targetEl = e.target as HTMLElement | null;
+        if (targetEl?.id === 'preview-seek-bar') return;
+        e.preventDefault();
+        updateShuttleRate(0);
+        pausePreviewIfPlaying();
+        stepPlayheadFrames(e.key === 'ArrowLeft' ? -1 : 1, DEFAULT_FPS);
       }
     };
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, []);
+  }, [updateShuttleRate]);
 
   // Window pointermove/pointerup for smooth drag/trim/scrub
   useEffect(() => {
@@ -877,8 +1197,12 @@ export function Timeline() {
 
     const handleWindowPointerUp = () => {
       if (!dragRef.current) return;
+      const mode = dragRef.current.mode;
       dragRef.current = null;
       snapGuideMsRef.current = null;
+      if (mode === 'move' || mode === 'trim-left' || mode === 'trim-right') {
+        commitHistoryBatch();
+      }
       setCursorStyle(getTimelineState().tool === 'split' ? 'crosshair' : 'default');
       scheduleDraw();
     };
@@ -932,6 +1256,7 @@ export function Timeline() {
       ((e.clientX - rect.left + scrollPosRef.current.left) / currentPxPerSec) *
         1000,
     );
+    updateShuttleRate(0);
     setPlayheadMs(timeMs);
     dragRef.current = { mode: 'scrub' };
     scheduleDraw();
@@ -957,12 +1282,23 @@ export function Timeline() {
     );
 
     if (current.tool === 'split') {
-      setCursorStyle(hit.clip && hit.track && !hit.track.locked ? 'crosshair' : 'default');
+      setCursorStyle(
+        hit.clip && hit.track
+          ? hit.track.locked
+            ? 'not-allowed'
+            : 'crosshair'
+          : 'default',
+      );
       return;
     }
 
-    if (!hit.clip || !hit.track || hit.track.locked) {
+    if (!hit.clip || !hit.track) {
       setCursorStyle('default');
+      return;
+    }
+
+    if (hit.track.locked) {
+      setCursorStyle('not-allowed');
       return;
     }
 
@@ -1000,6 +1336,7 @@ export function Timeline() {
         setPlayheadMs(hit.timeMs);
         splitClipAtPlayhead(hit.clip.id, hit.timeMs);
       } else {
+        updateShuttleRate(0);
         setPlayheadMs(hit.timeMs);
         if (hit.track) {
           selectTrack(hit.track.id);
@@ -1011,6 +1348,8 @@ export function Timeline() {
     if (hit.clip && hit.track) {
       selectClip(hit.clip.id);
       if (hit.track.locked) return;
+
+      beginHistoryBatch();
 
       if (hit.zone === 'left') {
         dragRef.current = { mode: 'trim-left', clipId: hit.clip.id };
@@ -1036,6 +1375,7 @@ export function Timeline() {
     if (hit.track) {
       selectTrack(hit.track.id);
     }
+    updateShuttleRate(0);
     setPlayheadMs(hit.timeMs);
     dragRef.current = { mode: 'scrub' };
   };
@@ -1081,6 +1421,23 @@ export function Timeline() {
             onClick={handleSplitButtonClick}
           >
             <SplitIcon size={14} />
+          </button>
+          <button
+            type="button"
+            className="icon-button"
+            id="btn-tool-ripple-delete"
+            disabled={!canRippleDelete}
+            title="リップル削除 (Shift+Delete)"
+            aria-label="Ripple delete selected clip"
+            onClick={() => {
+              rippleDeleteSelectedClip();
+            }}
+            style={{
+              opacity: canRippleDelete ? 1 : 0.35,
+              cursor: canRippleDelete ? 'pointer' : 'default',
+            }}
+          >
+            <RippleDeleteIcon size={14} />
           </button>
           <span className="toolbar-divider" aria-hidden="true" />
           <button
@@ -1180,6 +1537,28 @@ export function Timeline() {
               </div>
             )}
           </div>
+          {shuttleRate !== 0 && (
+            <span
+              role="status"
+              aria-live="polite"
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                height: '20px',
+                marginLeft: 'var(--space-2)',
+                padding: '0 6px',
+                border: 'var(--border-subtle)',
+                borderRadius: 'var(--radius-xs)',
+                backgroundColor: 'var(--color-bg)',
+                color: 'var(--color-text-primary)',
+                fontFamily: 'var(--font-mono)',
+                fontSize: '10px',
+                fontVariantNumeric: 'tabular-nums',
+              }}
+            >
+              {shuttleRate < 0 ? `◀ ${Math.abs(shuttleRate)}×` : `▶ ${shuttleRate}×`}
+            </span>
+          )}
         </div>
 
         <div className="toolbar-group" aria-label="Timeline zoom">
@@ -1251,11 +1630,11 @@ export function Timeline() {
                   />
                   <div
                     className="track-header-content"
-                    style={{ padding: '0 4px 0 6px', gap: '4px' }}
+                    style={{ padding: '0 3px 0 5px', gap: '3px' }}
                   >
                     <div
                       className="track-id-group"
-                      style={{ gap: '5px', minWidth: 0 }}
+                      style={{ gap: '4px', minWidth: 0 }}
                     >
                       <span
                         className="track-kind-dot"
@@ -1265,7 +1644,7 @@ export function Timeline() {
                       <span
                         className="track-id"
                         style={{
-                          opacity: track.hidden ? 0.5 : 1,
+                          opacity: track.hidden ? 0.45 : track.muted ? 0.65 : 1,
                           overflow: 'hidden',
                           textOverflow: 'ellipsis',
                           whiteSpace: 'nowrap',
@@ -1274,7 +1653,7 @@ export function Timeline() {
                         {track.name}
                       </span>
                     </div>
-                    <div className="track-actions" style={{ gap: '1px' }}>
+                    <div className="track-actions" style={{ gap: '1px', flexShrink: 0 }}>
                       <button
                         type="button"
                         className="track-action-button"
@@ -1290,15 +1669,52 @@ export function Timeline() {
                           toggleTrackHidden(track.id);
                         }}
                         style={{
-                          width: '18px',
-                          height: '18px',
+                          width: '17px',
+                          height: '17px',
                           color: track.hidden
                             ? 'var(--color-text-primary)'
                             : undefined,
-                          opacity: track.hidden ? 0.55 : 1,
+                          backgroundColor: track.hidden
+                            ? 'var(--color-surface-hover)'
+                            : undefined,
                         }}
                       >
-                        <EyeIcon size={11} />
+                        {track.hidden ? (
+                          <EyeOffIcon size={11} />
+                        ) : (
+                          <EyeIcon size={11} />
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        className="track-action-button"
+                        title={
+                          track.muted
+                            ? `${track.name} のミュート解除`
+                            : `${track.name} をミュート`
+                        }
+                        aria-label={`Mute ${track.name}`}
+                        aria-pressed={track.muted}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          toggleTrackMuted(track.id);
+                        }}
+                        style={{
+                          width: '17px',
+                          height: '17px',
+                          color: track.muted
+                            ? 'var(--color-text-primary)'
+                            : undefined,
+                          backgroundColor: track.muted
+                            ? 'var(--color-surface-hover)'
+                            : undefined,
+                        }}
+                      >
+                        {track.muted ? (
+                          <VolumeMutedIcon size={11} />
+                        ) : (
+                          <VolumeIcon size={11} />
+                        )}
                       </button>
                       <button
                         type="button"
@@ -1315,8 +1731,8 @@ export function Timeline() {
                           toggleTrackLocked(track.id);
                         }}
                         style={{
-                          width: '18px',
-                          height: '18px',
+                          width: '17px',
+                          height: '17px',
                           color: track.locked
                             ? 'var(--color-text-primary)'
                             : undefined,
@@ -1330,17 +1746,24 @@ export function Timeline() {
                       <button
                         type="button"
                         className="track-action-button"
-                        title={`${track.name} を削除`}
+                        title={
+                          track.locked
+                            ? `${track.name} はロック中のため削除できません`
+                            : `${track.name} を削除`
+                        }
                         aria-label={`Delete ${track.name}`}
+                        disabled={track.locked}
                         onClick={(e) => {
                           e.stopPropagation();
                           removeTrack(track.id);
                         }}
                         style={{
-                          width: '18px',
-                          height: '18px',
+                          width: '17px',
+                          height: '17px',
                           fontSize: '12px',
                           lineHeight: 1,
+                          opacity: track.locked ? 0.3 : 1,
+                          cursor: track.locked ? 'not-allowed' : 'pointer',
                         }}
                       >
                         ×
