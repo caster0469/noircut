@@ -1076,6 +1076,40 @@ export function duplicateSelectedClip(): Clip | null {
   return duplicateClip(state.selectedClipId);
 }
 
+export function subscribeTimelineStore(listener: () => void): () => void {
+  return subscribe(listener);
+}
+
+export function createDefaultTracks(): Track[] {
+  return cloneTracks(INITIAL_TRACKS);
+}
+
+export function restoreTimeline(
+  tracks: Track[],
+  options?: { playheadMs?: number },
+): void {
+  past = [];
+  future = [];
+  batchStartSnapshot = null;
+  const restoredTracks = reindexTracks(cloneTracks(tracks));
+  const nextPlayheadMs =
+    options?.playheadMs !== undefined && Number.isFinite(options.playheadMs)
+      ? Math.max(0, Math.round(options.playheadMs))
+      : 0;
+
+  emit({
+    ...state,
+    tracks: restoredTracks,
+    selectedTrackId: null,
+    selectedClipId: null,
+    playheadMs: nextPlayheadMs,
+  });
+}
+
+export function resetTimeline(): void {
+  restoreTimeline(INITIAL_TRACKS, { playheadMs: 0 });
+}
+
 export function useTimelineStore(): TimelineStoreState {
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
