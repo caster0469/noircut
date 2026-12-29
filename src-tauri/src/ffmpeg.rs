@@ -79,7 +79,7 @@ fn search_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-fn find_binary(name: &str) -> Option<PathBuf> {
+pub(crate) fn find_binary(name: &str) -> Option<PathBuf> {
     let names = candidate_names(name);
     for dir in search_dirs() {
         for candidate in &names {
@@ -100,7 +100,7 @@ fn first_non_empty_line(bytes: &[u8]) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-fn new_command(path: &Path) -> Command {
+pub(crate) fn new_command(path: &Path) -> Command {
     let mut cmd = Command::new(path);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -521,7 +521,7 @@ fn stderr_tail(bytes: &[u8], max_lines: usize, max_chars: usize) -> String {
     }
 }
 
-fn resolve_home_dir() -> Option<PathBuf> {
+pub(crate) fn resolve_home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)

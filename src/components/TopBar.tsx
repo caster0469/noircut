@@ -1,9 +1,57 @@
 import { useEffect, useMemo, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import {
+  AUTOSAVE_INTERVAL_MS,
+  openProject,
+  runAutoSaveIfNeeded,
+  saveProject,
+  saveProjectAs,
+  useProjectStore,
+} from '../store/projectStore';
 import { showToast, useMediaStore } from '../store/mediaStore';
 import { redo, undo, useTimelineStore } from '../store/timelineStore';
 import type { MediaAsset, MediaKind } from '../types/project';
 import { ExportIcon, LogoMark } from './Icons';
+
+function FolderOpenIcon({ size = 13 }: { size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.4}
+      strokeLinecap="square"
+      strokeLinejoin="miter"
+      aria-hidden="true"
+    >
+      <path d="M2 3.5H6L7.5 5H13.5V7" />
+      <path d="M2 12.5V3.5" />
+      <path d="M2 12.5L3.6 7H14.5L12.9 12.5H2Z" />
+    </svg>
+  );
+}
+
+function SaveIcon({ size = 13 }: { size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.4}
+      strokeLinecap="square"
+      strokeLinejoin="miter"
+      aria-hidden="true"
+    >
+      <path d="M3 2.5H11.5L13.5 4.5V13.5H3V2.5Z" />
+      <path d="M5.5 2.5V6H10.5V2.5" />
+      <path d="M5 13.5V9.5H11V13.5" />
+    </svg>
+  );
+}
 
 function UndoIcon({ size = 13 }: { size?: number }) {
   return (
@@ -167,12 +215,17 @@ function extractErrorText(err: unknown): string {
 export function TopBar({ projectName }: TopBarProps) {
   const { assets } = useMediaStore();
   const { tracks, canUndo, canRedo } = useTimelineStore();
+  const project = useProjectStore();
+  const activeProjectName = project.projectName || projectName;
+  const projectBusy = project.isSaving || project.isLoading;
 
   const [ffmpegStatus, setFfmpegStatus] = useState<FfmpegStatus | null>(null);
   const [checkFailed, setCheckFailed] = useState(false);
 
   const [exportOpen, setExportOpen] = useState(false);
-  const [outputPath, setOutputPath] = useState(() => defaultMp4Filename(projectName));
+  const [outputPath, setOutputPath] = useState(() =>
+    defaultMp4Filename(activeProjectName),
+  );
   const [resolutionId, setResolutionId] = useState('1080p');
   const [fps, setFps] = useState(30);
   const [dialogHint, setDialogHint] = useState<string | null>(null);
@@ -180,6 +233,38 @@ export function TopBar({ projectName }: TopBarProps) {
   const [exportPhase, setExportPhase] = useState<ExportPhase>('idle');
   const [exportResult, setExportResult] = useState<ExportResult | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      void runAutoSaveIfNeeded();
+    }, AUTOSAVE_INTERVAL_MS);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
+    const handleProjectShortcut = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      if (exportOpen) return;
+
+      const keyLower = e.key.toLowerCase();
+      if (keyLower === 's') {
+        e.preventDefault();
+        if (e.shiftKey) {
+          void saveProjectAs();
+        } else {
+          void saveProject();
+        }
+        return;
+      }
+      if (keyLower === 'o' && !e.shiftKey) {
+        e.preventDefault();
+        void openProject();
+      }
+    };
+    window.addEventListener('keydown', handleProjectShortcut);
+    return () => window.removeEventListener('keydown', handleProjectShortcut);
+  }, [exportOpen]);
 
   useEffect(() => {
     let cancelled = false;
@@ -331,7 +416,7 @@ export function TopBar({ projectName }: TopBarProps) {
     setExportOpen(true);
 
     // Attempt native save dialog on open if user hasn't picked a path yet.
-    const defaultName = defaultMp4Filename(projectName);
+    const defaultName = defaultMp4Filename(activeProjectName);
     if (!outputPath.trim() || outputPath === defaultName) {
       setPickingPath(true);
       try {
@@ -354,7 +439,7 @@ export function TopBar({ projectName }: TopBarProps) {
     setPickingPath(true);
     try {
       const picked = await invoke<string | null>('pick_save_path', {
-        defaultName: defaultMp4Filename(projectName),
+        defaultName: defaultMp4Filename(activeProjectName),
       });
       if (picked) {
         setOutputPath(picked);
@@ -418,6 +503,150 @@ export function TopBar({ projectName }: TopBarProps) {
             className="toolbar-divider"
             aria-hidden="true"
             style={{ marginLeft: 'var(--space-2)' }}
+          />
+          <div
+            role="group"
+            aria-label="プロジェクト"
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '4px',
+              marginLeft: 'var(--space-1)',
+            }}
+          >
+            <button
+              type="button"
+              id="btn-project-open"
+              disabled={projectBusy}
+              title="プロジェクトを開く (Ctrl+O)"
+              aria-label="開く"
+              onClick={() => {
+                void openProject();
+              }}
+              onMouseEnter={(e) => {
+                if (!projectBusy) {
+                  e.currentTarget.style.backgroundColor =
+                    'var(--color-surface-hover)';
+                }
+              }}
+              onMouseLeave={(e) => {
+                e.currentTarget.style.backgroundColor = 'var(--color-bg)';
+              }}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '4px',
+                height: '26px',
+                padding: '0 7px',
+                border: 'var(--border-default)',
+                borderRadius: 'var(--radius-xs)',
+                backgroundColor: 'var(--color-bg)',
+                color: projectBusy
+                  ? 'var(--color-text-muted)'
+                  : 'var(--color-text-primary)',
+                fontSize: 'var(--text-xs)',
+                fontWeight: 500,
+                whiteSpace: 'nowrap',
+                opacity: projectBusy ? 0.5 : 1,
+                cursor: projectBusy ? 'not-allowed' : 'pointer',
+                transition: 'background-color 120ms ease, color 120ms ease',
+              }}
+            >
+              <FolderOpenIcon size={12} />
+              <span>{project.isLoading ? '読込中...' : '開く'}</span>
+            </button>
+            <button
+              type="button"
+              id="btn-project-save"
+              disabled={projectBusy}
+              title={
+                project.projectPath
+                  ? `保存 (Ctrl+S) — ${project.projectPath}`
+                  : '保存 / 名前を付けて保存 (Ctrl+S)'
+              }
+              aria-label="保存"
+              onClick={() => {
+                void saveProject();
+              }}
+              onMouseEnter={(e) => {
+                if (!projectBusy) {
+                  e.currentTarget.style.backgroundColor =
+                    'var(--color-surface-hover)';
+                }
+              }}
+              onMouseLeave={(e) => {
+                e.currentTarget.style.backgroundColor = 'var(--color-bg)';
+              }}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '4px',
+                height: '26px',
+                padding: '0 7px',
+                border: project.isDirty
+                  ? '1px solid var(--color-text-secondary)'
+                  : 'var(--border-default)',
+                borderRadius: 'var(--radius-xs)',
+                backgroundColor: 'var(--color-bg)',
+                color: projectBusy
+                  ? 'var(--color-text-muted)'
+                  : 'var(--color-text-primary)',
+                fontSize: 'var(--text-xs)',
+                fontWeight: project.isDirty ? 600 : 500,
+                whiteSpace: 'nowrap',
+                opacity: projectBusy ? 0.5 : 1,
+                cursor: projectBusy ? 'not-allowed' : 'pointer',
+                transition: 'background-color 120ms ease, color 120ms ease',
+              }}
+            >
+              <SaveIcon size={12} />
+              <span>{project.isSaving ? '保存中...' : '保存'}</span>
+            </button>
+            <button
+              type="button"
+              id="btn-project-save-as"
+              disabled={projectBusy}
+              title="名前を付けて保存 (Ctrl+Shift+S)"
+              aria-label="名前を付けて保存"
+              onClick={() => {
+                void saveProjectAs();
+              }}
+              onMouseEnter={(e) => {
+                if (!projectBusy) {
+                  e.currentTarget.style.backgroundColor =
+                    'var(--color-surface-hover)';
+                }
+              }}
+              onMouseLeave={(e) => {
+                e.currentTarget.style.backgroundColor = 'var(--color-bg)';
+              }}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '4px',
+                height: '26px',
+                padding: '0 7px',
+                border: 'var(--border-subtle)',
+                borderRadius: 'var(--radius-xs)',
+                backgroundColor: 'var(--color-bg)',
+                color: projectBusy
+                  ? 'var(--color-text-muted)'
+                  : 'var(--color-text-secondary)',
+                fontSize: 'var(--text-xs)',
+                fontWeight: 500,
+                whiteSpace: 'nowrap',
+                opacity: projectBusy ? 0.5 : 1,
+                cursor: projectBusy ? 'not-allowed' : 'pointer',
+                transition: 'background-color 120ms ease, color 120ms ease',
+              }}
+            >
+              <span>別名保存</span>
+            </button>
+          </div>
+          <span
+            className="toolbar-divider"
+            aria-hidden="true"
+            style={{ marginLeft: 'var(--space-1)' }}
           />
           <div
             role="group"
@@ -527,7 +756,26 @@ export function TopBar({ projectName }: TopBarProps) {
         </div>
 
         <div className="topbar-center" aria-label="Active project">
-          <span className="project-name">{projectName}</span>
+          <span
+            className="project-name"
+            title={project.projectPath ?? undefined}
+          >
+            {activeProjectName}
+          </span>
+          {project.isDirty && (
+            <span
+              aria-label="未保存の変更があります"
+              title="未保存の変更があります"
+              style={{
+                color: 'var(--color-text-secondary)',
+                fontSize: 'var(--text-sm)',
+                lineHeight: 1,
+                flexShrink: 0,
+              }}
+            >
+              •
+            </span>
+          )}
           <span className="project-ext">.noircut.json</span>
         </div>
 

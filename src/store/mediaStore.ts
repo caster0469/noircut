@@ -177,6 +177,33 @@ export async function importMediaPaths(paths: string[]): Promise<void> {
   }
 }
 
+export function getMediaState(): MediaStoreState {
+  return state;
+}
+
+export function subscribeMediaStore(listener: () => void): () => void {
+  return subscribe(listener);
+}
+
+export function setAssets(assets: MediaAsset[]): void {
+  const nextAssets = assets.map((asset) => ({ ...asset }));
+  emit({
+    ...state,
+    assets: nextAssets,
+    selectedAssetId: nextAssets.length > 0 ? nextAssets[0].id : null,
+    importing: false,
+  });
+}
+
+export function resetMediaStore(): void {
+  emit({
+    ...state,
+    assets: [],
+    selectedAssetId: null,
+    importing: false,
+  });
+}
+
 export function useMediaStore(): MediaStoreState {
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }

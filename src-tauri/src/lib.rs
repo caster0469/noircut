@@ -1,4 +1,5 @@
 mod ffmpeg;
+mod project_io;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -7,7 +8,11 @@ pub fn run() {
             ffmpeg::check_ffmpeg_status,
             ffmpeg::probe_media,
             ffmpeg::export_mp4,
-            ffmpeg::pick_save_path
+            ffmpeg::pick_save_path,
+            project_io::save_project,
+            project_io::load_project,
+            project_io::pick_project_save_path,
+            project_io::pick_project_open_path
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
