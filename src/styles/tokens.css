@@ -1,0 +1,63 @@
+:root {
+  /* Base monochrome surfaces */
+  --color-bg: #0A0A0A;
+  --color-panel: #121212;
+  --color-panel-elevated: #171717;
+  --color-surface-hover: #1E1E1E;
+  --color-surface-active: #242424;
+  --color-canvas-bg: #080808;
+
+  /* Borders */
+  --color-border: #262626;
+  --border-default: 1px solid #262626;
+  --border-subtle: 1px solid #1C1C1C;
+
+  /* Typography */
+  --color-text-primary: #F5F5F5;
+  --color-text-secondary: #8A8A8A;
+  --color-text-muted: #5C5C5C;
+
+  /* Primary inverted action */
+  --color-action-bg: #F5F5F5;
+  --color-action-bg-hover: #E0E0E0;
+  --color-action-fg: #0A0A0A;
+
+  /* Low-saturation track palette */
+  --color-track-video: #2D4A6B;
+  --color-track-text: #6B5228;
+  --color-track-audio: #245447;
+  --color-track-bgm: #463766;
+  --color-track-3d: #3E4C59;
+
+  /* Font stacks */
+  --font-sans: -apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI',
+    'Hiragino Sans', 'Noto Sans JP', sans-serif;
+  --font-mono: 'JetBrains Mono', 'SF Mono', 'Fira Code', ui-monospace,
+    SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  /* Typography scale */
+  --text-xs: 11px;
+  --text-sm: 12px;
+  --text-base: 13px;
+  --text-md: 14px;
+
+  /* Layout metrics */
+  --topbar-height: 44px;
+  --media-bin-width: 260px;
+  --inspector-width: 280px;
+  --timeline-height: 268px;
+  --timeline-toolbar-height: 36px;
+  --track-header-width: 128px;
+  --track-row-height: 40px;
+  --ruler-height: 26px;
+
+  /* Spacing & radius (flat aesthetic) */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --radius-none: 0px;
+  --radius-xs: 2px;
+  --radius-sm: 3px;
+}

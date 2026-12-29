@@ -1,0 +1,81 @@
+/**
+ * Minimal schema types for `.noircut.json` project files.
+ */
+
+export type TrackKind = 'video' | 'text' | 'audio' | 'bgm' | 'scene3d';
+
+export type ClipKind = TrackKind;
+
+export type Scene3DObjectType = 'mesh' | 'text3d' | 'light' | 'camera';
+
+export interface Transform {
+  x: number;
+  y: number;
+  scaleX: number;
+  scaleY: number;
+  rotation: number;
+  opacity: number;
+}
+
+export interface TranscriptToken {
+  id: string;
+  text: string;
+  startMs: number;
+  endMs: number;
+  confidence?: number;
+  speaker?: string;
+}
+
+export interface Scene3DObject {
+  id: string;
+  name: string;
+  type: Scene3DObjectType;
+  position: [number, number, number];
+  rotation: [number, number, number];
+  scale: [number, number, number];
+  visible: boolean;
+  assetPath?: string;
+  properties?: Record<string, unknown>;
+}
+
+export interface Clip {
+  id: string;
+  trackId: string;
+  kind: ClipKind;
+  name: string;
+  startMs: number;
+  durationMs: number;
+  sourcePath?: string;
+  sourceInMs?: number;
+  transform?: Transform;
+  textContent?: string;
+  transcriptTokens?: TranscriptToken[];
+  scene3dObjects?: Scene3DObject[];
+  muted?: boolean;
+  volume?: number;
+}
+
+export interface Track {
+  id: string;
+  name: string;
+  kind: TrackKind;
+  order: number;
+  muted: boolean;
+  locked: boolean;
+  hidden: boolean;
+  clips: Clip[];
+}
+
+export interface Project {
+  version: string;
+  id: string;
+  name: string;
+  width: number;
+  height: number;
+  fps: number;
+  sampleRate: number;
+  durationMs: number;
+  tracks: Track[];
+  createdAt: string;
+  updatedAt: string;
+}
