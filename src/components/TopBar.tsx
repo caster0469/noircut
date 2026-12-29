@@ -482,8 +482,8 @@ export function TopBar({ projectName }: TopBarProps) {
               disabled={!canRedo}
               title={
                 canRedo
-                  ? 'やり直し (Ctrl+Shift+Z)'
-                  : 'やり直せる操作はありません (Ctrl+Shift+Z)'
+                  ? 'やり直し (Ctrl+Shift+Z / Ctrl+Y)'
+                  : 'やり直せる操作はありません (Ctrl+Shift+Z / Ctrl+Y)'
               }
               aria-label="やり直し"
               onClick={() => {

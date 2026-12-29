@@ -14,6 +14,7 @@ export interface TimelineStoreState {
   tool: TimelineTool;
   canUndo: boolean;
   canRedo: boolean;
+  hasClipboardClip: boolean;
 }
 
 interface HistorySnapshot {
@@ -98,6 +99,7 @@ let nextClipSeq = 1;
 let past: HistorySnapshot[] = [];
 let future: HistorySnapshot[] = [];
 let batchStartSnapshot: HistorySnapshot | null = null;
+let clipboardClip: Clip | null = null;
 
 let state: TimelineStoreState = {
   tracks: INITIAL_TRACKS,
@@ -109,14 +111,35 @@ let state: TimelineStoreState = {
   tool: 'select',
   canUndo: false,
   canRedo: false,
+  hasClipboardClip: false,
 };
 
 const listeners = new Set<() => void>();
 
+function cloneClip(clip: Clip): Clip {
+  return {
+    ...clip,
+    ...(clip.transform ? { transform: { ...clip.transform } } : {}),
+    ...(clip.transcriptTokens
+      ? { transcriptTokens: clip.transcriptTokens.map((t) => ({ ...t })) }
+      : {}),
+    ...(clip.scene3dObjects
+      ? {
+          scene3dObjects: clip.scene3dObjects.map((obj) => ({
+            ...obj,
+            position: [...obj.position] as [number, number, number],
+            rotation: [...obj.rotation] as [number, number, number],
+            scale: [...obj.scale] as [number, number, number],
+          })),
+        }
+      : {}),
+  };
+}
+
 function cloneTracks(tracks: Track[]): Track[] {
   return tracks.map((track) => ({
     ...track,
-    clips: track.clips.map((clip) => ({ ...clip })),
+    clips: track.clips.map(cloneClip),
   }));
 }
 
@@ -186,6 +209,7 @@ function emit(next: TimelineStoreState): void {
     ...next,
     canUndo: past.length > 0,
     canRedo: future.length > 0,
+    hasClipboardClip: clipboardClip !== null,
   };
   for (const listener of listeners) {
     listener();
@@ -918,6 +942,94 @@ export function rippleDeleteSelectedClip(): boolean {
   return rippleDeleteClip(state.selectedClipId);
 }
 
+export function copyClip(clipId: string): boolean {
+  const location = findClipLocation(state.tracks, clipId);
+  if (!location) return false;
+
+  clipboardClip = cloneClip(location.clip);
+  emit({ ...state });
+  showToast(`${location.clip.name} をコピーしました`, 'info');
+  return true;
+}
+
+export function copySelectedClip(): boolean {
+  if (!state.selectedClipId) return false;
+  return copyClip(state.selectedClipId);
+}
+
+export function pasteClip(): Clip | null {
+  if (!clipboardClip) return null;
+
+  const clipToPaste = clipboardClip;
+  let targetTrack: Track | undefined;
+
+  if (state.selectedTrackId) {
+    const candidate = state.tracks.find((t) => t.id === state.selectedTrackId);
+    if (candidate && candidate.kind === clipToPaste.kind) {
+      targetTrack = candidate;
+    }
+  }
+
+  if (!targetTrack) {
+    const candidate = state.tracks.find((t) => t.id === clipToPaste.trackId);
+    if (candidate && candidate.kind === clipToPaste.kind) {
+      targetTrack = candidate;
+    }
+  }
+
+  if (!targetTrack) {
+    targetTrack = state.tracks.find((t) => t.kind === clipToPaste.kind);
+  }
+
+  const preAddSnapshot = captureSnapshot();
+
+  if (!targetTrack) {
+    targetTrack = addTrackInternal(clipToPaste.kind, false);
+  }
+
+  if (targetTrack.locked) {
+    showToast(`${targetTrack.name} はロックされているためペーストできません`, 'info');
+    return null;
+  }
+
+  if (batchStartSnapshot === null) {
+    pushHistory(preAddSnapshot);
+  }
+
+  const startMs = !hasOverlap(
+    targetTrack.clips,
+    state.playheadMs,
+    clipToPaste.durationMs,
+  )
+    ? state.playheadMs
+    : targetTrack.clips.reduce(
+        (maxEnd, c) => Math.max(maxEnd, c.startMs + c.durationMs),
+        0,
+      );
+
+  const pasted: Clip = {
+    ...cloneClip(clipToPaste),
+    id: createId('clip', nextClipSeq++),
+    trackId: targetTrack.id,
+    startMs,
+  };
+
+  const nextTracks = state.tracks.map((t) =>
+    t.id === targetTrack!.id
+      ? { ...t, clips: sortClips([...t.clips, pasted]) }
+      : t,
+  );
+
+  emit({
+    ...state,
+    tracks: nextTracks,
+    selectedTrackId: targetTrack.id,
+    selectedClipId: pasted.id,
+  });
+
+  return pasted;
+}
+
 export function duplicateClip(clipId: string): Clip | null {
   const location = findClipLocation(state.tracks, clipId);
   if (!location) return null;
@@ -938,7 +1050,7 @@ export function duplicateClip(clipId: string): Clip | null {
       );
 
   const duplicated: Clip = {
-    ...clip,
+    ...cloneClip(clip),
     id: createId('clip', nextClipSeq++),
     startMs,
   };
