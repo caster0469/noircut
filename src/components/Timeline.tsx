@@ -14,12 +14,16 @@ import {
   addTrack,
   beginHistoryBatch,
   commitHistoryBatch,
+  copyClip,
+  copySelectedClip,
   deleteClip,
   deleteSelectedClip,
   duplicateClip,
+  duplicateSelectedClip,
   getTimelineContentEndMs,
   getTimelineState,
   moveClip,
+  pasteClip,
   redo,
   removeTrack,
   rippleDeleteClip,
@@ -30,6 +34,7 @@ import {
   setTool,
   setZoom,
   splitClipAtPlayhead,
+  stepPlayheadFrames,
   toggleSnap,
   toggleTrackHidden,
   toggleTrackLocked,
@@ -126,6 +131,27 @@ function DuplicateIcon({ size = 13 }: { size?: number }) {
     >
       <rect x="5.5" y="5.5" width="8" height="8" />
       <path d="M10.5 5.5V2.5H2.5V10.5H5.5" />
+    </svg>
+  );
+}
+
+function CopyIcon({ size = 13 }: { size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.4}
+      strokeLinecap="square"
+      strokeLinejoin="miter"
+      aria-hidden="true"
+    >
+      <rect x="3.5" y="3.5" width="9" height="10" />
+      <path d="M6 3.5V2.2H10V3.5" />
+      <path d="M6 7H10" />
+      <path d="M6 9.8H9" />
     </svg>
   );
 }
@@ -1084,9 +1110,10 @@ export function Timeline() {
     };
   }, [contextMenu]);
 
-  // Minimal global shortcuts: Ctrl+Z / Ctrl+Shift+Z / Delete (Space play/pause is in PreviewMonitor)
+  // Global editing shortcuts (disabled while typing in inputs or dialogs are open)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
       if (isEditableTarget(e.target)) return;
       if (document.querySelector('[role="dialog"]')) return;
 
@@ -1104,7 +1131,7 @@ export function Timeline() {
           undo();
           return;
         }
-        if (keyLower === 'z' && e.shiftKey) {
+        if ((keyLower === 'z' && e.shiftKey) || (keyLower === 'y' && !e.shiftKey)) {
           e.preventDefault();
           dragRef.current = null;
           snapGuideMsRef.current = null;
@@ -1113,6 +1140,29 @@ export function Timeline() {
             getTimelineState().tool === 'split' ? 'crosshair' : 'default',
           );
           redo();
+          return;
+        }
+        if (keyLower === 'c' && !e.shiftKey) {
+          const hasTextSelection = Boolean(window.getSelection()?.toString());
+          if (!hasTextSelection && getTimelineState().selectedClipId) {
+            e.preventDefault();
+            setContextMenu(null);
+            copySelectedClip();
+          }
+          return;
+        }
+        if (keyLower === 'v' && !e.shiftKey) {
+          if (getTimelineState().hasClipboardClip) {
+            e.preventDefault();
+            setContextMenu(null);
+            pasteClip();
+          }
+          return;
+        }
+        if (keyLower === 'd' && !e.shiftKey) {
+          e.preventDefault();
+          setContextMenu(null);
+          duplicateSelectedClip();
           return;
         }
         return;
@@ -1126,15 +1176,41 @@ export function Timeline() {
         if (getTimelineState().tool === 'split') {
           setTool('select');
         }
+        selectClip(null);
         return;
       }
 
-      if (e.key === 'Delete' && !e.shiftKey) {
+      if (e.key === 'Delete' || e.key === 'Backspace') {
         if (getTimelineState().selectedClipId) {
           e.preventDefault();
           setContextMenu(null);
-          deleteSelectedClip();
+          if (e.shiftKey) {
+            rippleDeleteSelectedClip();
+          } else {
+            deleteSelectedClip();
+          }
         }
+        return;
+      }
+
+      if (keyLower === 's' && !e.shiftKey) {
+        if (getTimelineState().selectedClipId) {
+          e.preventDefault();
+          setContextMenu(null);
+          splitClipAtPlayhead();
+        }
+        return;
+      }
+
+      if (e.key === 'ArrowLeft' && !e.shiftKey) {
+        e.preventDefault();
+        stepPlayheadFrames(-1);
+        return;
+      }
+
+      if (e.key === 'ArrowRight' && !e.shiftKey) {
+        e.preventDefault();
+        stepPlayheadFrames(1);
       }
     };
 
@@ -1493,8 +1569,8 @@ export function Timeline() {
     action();
   };
 
-  const menuWidth = 176;
-  const menuHeight = 168;
+  const menuWidth = 196;
+  const menuHeight = 196;
   const contextMenuLeft = contextMenu
     ? Math.max(8, Math.min(contextMenu.clientX, window.innerWidth - menuWidth - 8))
     : 0;
@@ -1537,8 +1613,8 @@ export function Timeline() {
             label="やり直し"
             title={
               canRedo
-                ? 'やり直し (Ctrl+Shift+Z)'
-                : 'やり直せる操作はありません (Ctrl+Shift+Z)'
+                ? 'やり直し (Ctrl+Shift+Z / Ctrl+Y)'
+                : 'やり直せる操作はありません (Ctrl+Shift+Z / Ctrl+Y)'
             }
             icon={<RedoIcon size={13} />}
             disabled={!canRedo}
@@ -1564,18 +1640,34 @@ export function Timeline() {
             title={
               tool === 'split'
                 ? '分割モード中: クリップをクリックして分割（もう一度押して終了）'
-                : '選択クリップを再生ヘッドで分割／クリック分割モード切替'
+                : '選択クリップを再生ヘッドで分割 (S)／クリック分割モード切替'
             }
             icon={<SplitIcon size={13} />}
             active={tool === 'split'}
             onClick={handleSplitButtonClick}
           />
           <ToolbarButton
+            id="btn-tool-duplicate"
+            label="複製"
+            title={
+              canEditSelectedClip
+                ? '選択クリップを複製 (Ctrl+D)'
+                : selectedClipTrack?.locked
+                  ? `${selectedClipTrack.name} はロック中のため複製できません`
+                  : '複製するクリップを選択してください'
+            }
+            icon={<DuplicateIcon size={13} />}
+            disabled={!canEditSelectedClip}
+            onClick={() => {
+              duplicateSelectedClip();
+            }}
+          />
+          <ToolbarButton
             id="btn-tool-delete"
             label="削除"
             title={
               canEditSelectedClip
-                ? '選択クリップを削除 (Delete)'
+                ? '選択クリップを削除 (Delete / Backspace)'
                 : selectedClipTrack?.locked
                   ? `${selectedClipTrack.name} はロック中のため削除できません`
                   : '削除するクリップを選択してください'
@@ -1591,7 +1683,7 @@ export function Timeline() {
             label="詰めて削除"
             title={
               canEditSelectedClip
-                ? '選択クリップを削除して後ろを詰める（リップル削除）'
+                ? '選択クリップを削除して後ろを詰める (Shift+Delete)'
                 : selectedClipTrack?.locked
                   ? `${selectedClipTrack.name} はロック中のため削除できません`
                   : '詰めて削除するクリップを選択してください'
@@ -2104,6 +2196,7 @@ export function Timeline() {
               {
                 id: 'ctx-clip-split',
                 label: '分割',
+                shortcut: 'S',
                 icon: <SplitIcon size={13} />,
                 disabled: !contextMenu.canSplit,
                 title: contextMenu.locked
@@ -2111,7 +2204,7 @@ export function Timeline() {
                   : !contextMenu.canSplit
                     ? 'クリップの端に近いため分割できません'
                     : contextMenu.splitAtPlayhead
-                      ? '再生ヘッド位置で分割'
+                      ? '再生ヘッド位置で分割 (S)'
                       : '右クリック位置で分割',
                 onClick: () =>
                   handleContextAction(() => {
@@ -2122,13 +2215,26 @@ export function Timeline() {
                   }),
               },
               {
+                id: 'ctx-clip-copy',
+                label: 'コピー',
+                shortcut: 'Ctrl+C',
+                icon: <CopyIcon size={13} />,
+                disabled: false,
+                title: 'クリップをコピー (Ctrl+C)',
+                onClick: () =>
+                  handleContextAction(() => {
+                    copyClip(contextMenu.clipId);
+                  }),
+              },
+              {
                 id: 'ctx-clip-duplicate',
                 label: '複製',
+                shortcut: 'Ctrl+D',
                 icon: <DuplicateIcon size={13} />,
                 disabled: contextMenu.locked,
                 title: contextMenu.locked
                   ? `${contextMenu.trackName} はロック中のため複製できません`
-                  : '同じトラックにクリップを複製',
+                  : '同じトラックにクリップを複製 (Ctrl+D)',
                 onClick: () =>
                   handleContextAction(() => {
                     duplicateClip(contextMenu.clipId);
@@ -2174,6 +2280,16 @@ export function Timeline() {
             >
               {item.icon}
               <span>{item.label}</span>
+              <span
+                style={{
+                  marginLeft: 'auto',
+                  fontFamily: 'var(--font-mono)',
+                  fontSize: '10px',
+                  color: 'var(--color-text-muted)',
+                }}
+              >
+                {item.shortcut}
+              </span>
             </button>
           ))}
 
@@ -2191,11 +2307,12 @@ export function Timeline() {
               {
                 id: 'ctx-clip-delete',
                 label: '削除',
+                shortcut: 'Del',
                 icon: <TrashIcon size={13} />,
                 disabled: contextMenu.locked,
                 title: contextMenu.locked
                   ? `${contextMenu.trackName} はロック中のため削除できません`
-                  : 'クリップを削除 (Delete)',
+                  : 'クリップを削除 (Delete / Backspace)',
                 onClick: () =>
                   handleContextAction(() => {
                     deleteClip(contextMenu.clipId);
@@ -2204,11 +2321,12 @@ export function Timeline() {
               {
                 id: 'ctx-clip-ripple-delete',
                 label: '詰めて削除',
+                shortcut: 'Shift+Del',
                 icon: <RippleDeleteIcon size={13} />,
                 disabled: contextMenu.locked,
                 title: contextMenu.locked
                   ? `${contextMenu.trackName} はロック中のため削除できません`
-                  : '削除して後ろのクリップを詰める',
+                  : '削除して後ろのクリップを詰める (Shift+Delete)',
                 onClick: () =>
                   handleContextAction(() => {
                     rippleDeleteClip(contextMenu.clipId);
@@ -2254,6 +2372,16 @@ export function Timeline() {
             >
               {item.icon}
               <span>{item.label}</span>
+              <span
+                style={{
+                  marginLeft: 'auto',
+                  fontFamily: 'var(--font-mono)',
+                  fontSize: '10px',
+                  color: 'var(--color-text-muted)',
+                }}
+              >
+                {item.shortcut}
+              </span>
             </button>
           ))}
         </div>
