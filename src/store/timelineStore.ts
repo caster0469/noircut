@@ -1,5 +1,12 @@
 import { useSyncExternalStore } from 'react';
-import type { Clip, MediaAsset, Track, TrackKind } from '../types/project';
+import type {
+  Clip,
+  MediaAsset,
+  TextStyle,
+  Track,
+  TrackKind,
+  Transform,
+} from '../types/project';
 import { showToast } from './mediaStore';
 
 export type TimelineTool = 'select' | 'split';
@@ -28,8 +35,29 @@ export const MAX_ZOOM = 4;
 export const ZOOM_STEPS = [0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4] as const;
 export const MIN_CLIP_DURATION_MS = 100;
 export const DEFAULT_IMAGE_DURATION_MS = 5000;
+export const DEFAULT_TEXT_DURATION_MS = 3000;
 export const DEFAULT_TIMELINE_DURATION_MS = 30000;
 export const DEFAULT_FPS = 30;
+export const MIN_PLAYBACK_RATE = 0.25;
+export const MAX_PLAYBACK_RATE = 4;
+export const DEFAULT_TRANSFORM: Transform = {
+  x: 0,
+  y: 0,
+  scaleX: 1,
+  scaleY: 1,
+  rotation: 0,
+  opacity: 1,
+};
+export const DEFAULT_TEXT_STYLE: TextStyle = {
+  fontSize: 48,
+  color: '#FFFFFF',
+  outlineEnabled: true,
+  outlineColor: '#000000',
+  outlineWidth: 3,
+  shadowEnabled: true,
+  backgroundEnabled: false,
+  backgroundColor: '#000000',
+};
 const MAX_HISTORY = 100;
 
 const TRACK_PREFIX: Record<TrackKind, string> = {
@@ -120,6 +148,7 @@ function cloneClip(clip: Clip): Clip {
   return {
     ...clip,
     ...(clip.transform ? { transform: { ...clip.transform } } : {}),
+    ...(clip.textStyle ? { textStyle: { ...clip.textStyle } } : {}),
     ...(clip.transcriptTokens
       ? { transcriptTokens: clip.transcriptTokens.map((t) => ({ ...t })) }
       : {}),
@@ -134,6 +163,34 @@ function cloneClip(clip: Clip): Clip {
         }
       : {}),
   };
+}
+
+function transformEqual(a?: Transform, b?: Transform): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.x === b.x &&
+    a.y === b.y &&
+    a.scaleX === b.scaleX &&
+    a.scaleY === b.scaleY &&
+    a.rotation === b.rotation &&
+    a.opacity === b.opacity
+  );
+}
+
+function textStyleEqual(a?: TextStyle, b?: TextStyle): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.fontSize === b.fontSize &&
+    a.color === b.color &&
+    a.outlineEnabled === b.outlineEnabled &&
+    a.outlineColor === b.outlineColor &&
+    a.outlineWidth === b.outlineWidth &&
+    a.shadowEnabled === b.shadowEnabled &&
+    a.backgroundEnabled === b.backgroundEnabled &&
+    a.backgroundColor === b.backgroundColor
+  );
 }
 
 function cloneTracks(tracks: Track[]): Track[] {
@@ -182,7 +239,13 @@ function tracksEqual(a: Track[], b: Track[]): boolean {
         ca.sourceInMs !== cb.sourceInMs ||
         ca.muted !== cb.muted ||
         ca.volume !== cb.volume ||
-        ca.textContent !== cb.textContent
+        ca.pan !== cb.pan ||
+        ca.fadeInSec !== cb.fadeInSec ||
+        ca.fadeOutSec !== cb.fadeOutSec ||
+        ca.playbackRate !== cb.playbackRate ||
+        ca.textContent !== cb.textContent ||
+        !transformEqual(ca.transform, cb.transform) ||
+        !textStyleEqual(ca.textStyle, cb.textStyle)
       ) {
         return false;
       }
@@ -444,14 +507,18 @@ export function redo(): boolean {
   return true;
 }
 
-function addTrackInternal(kind: TrackKind, recordHistory: boolean): Track {
+function addTrackInternal(
+  kind: TrackKind,
+  recordHistory: boolean,
+  nameOverride?: string,
+): Track {
   if (recordHistory) {
     recordHistoryIfUnbatched();
   }
 
   const newTrack: Track = {
     id: createId(kind, nextTrackSeq++),
-    name: nextTrackName(state.tracks, kind),
+    name: nameOverride ?? nextTrackName(state.tracks, kind),
     kind,
     order: 0,
     muted: false,
@@ -1074,6 +1141,139 @@ export function duplicateClip(clipId: string): Clip | null {
 export function duplicateSelectedClip(): Clip | null {
   if (!state.selectedClipId) return null;
   return duplicateClip(state.selectedClipId);
+}
+
+function deriveTextClipName(textContent: string): string {
+  const firstLine = textContent
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find((line) => line.length > 0);
+  if (!firstLine) return 'テキスト';
+  return firstLine.length > 24 ? `${firstLine.slice(0, 24)}…` : firstLine;
+}
+
+export function addTextClip(options?: {
+  text?: string;
+  startMs?: number;
+  durationMs?: number;
+}): Clip | null {
+  let targetTrack = state.tracks.find(
+    (t) => t.kind === 'text' && t.name === 'T1',
+  );
+
+  if (targetTrack?.locked) {
+    showToast(`${targetTrack.name} はロックされているためテキストを追加できません`, 'info');
+    return null;
+  }
+
+  const preAddSnapshot = captureSnapshot();
+
+  if (!targetTrack) {
+    targetTrack = addTrackInternal('text', false, 'T1');
+  }
+
+  if (batchStartSnapshot === null) {
+    pushHistory(preAddSnapshot);
+  }
+
+  const textContent = options?.text ?? 'テキスト';
+  const startMs =
+    options?.startMs !== undefined && Number.isFinite(options.startMs)
+      ? Math.max(0, Math.round(options.startMs))
+      : state.playheadMs;
+  const durationMs =
+    options?.durationMs !== undefined && Number.isFinite(options.durationMs)
+      ? Math.max(MIN_CLIP_DURATION_MS, Math.round(options.durationMs))
+      : DEFAULT_TEXT_DURATION_MS;
+
+  const clip: Clip = {
+    id: createId('clip', nextClipSeq++),
+    trackId: targetTrack.id,
+    kind: 'text',
+    name: deriveTextClipName(textContent),
+    startMs,
+    durationMs,
+    textContent,
+    transform: { ...DEFAULT_TRANSFORM },
+    textStyle: { ...DEFAULT_TEXT_STYLE },
+  };
+
+  const nextTracks = state.tracks.map((track) =>
+    track.id === targetTrack!.id
+      ? { ...track, clips: sortClips([...track.clips, clip]) }
+      : track,
+  );
+
+  emit({
+    ...state,
+    tracks: nextTracks,
+    selectedTrackId: targetTrack.id,
+    selectedClipId: clip.id,
+  });
+
+  return clip;
+}
+
+export function updateClip(
+  clipId: string,
+  patch: Partial<Omit<Clip, 'id' | 'trackId' | 'kind'>>,
+): boolean {
+  const location = findClipLocation(state.tracks, clipId);
+  if (!location || location.track.locked) return false;
+
+  const { clip, track } = location;
+  const nextTransform =
+    patch.transform !== undefined ? { ...patch.transform } : clip.transform;
+  const nextTextStyle =
+    patch.textStyle !== undefined ? { ...patch.textStyle } : clip.textStyle;
+  const nextTextContent =
+    patch.textContent !== undefined ? patch.textContent : clip.textContent;
+  const nextName =
+    patch.name !== undefined
+      ? patch.name
+      : clip.kind === 'text' && patch.textContent !== undefined
+        ? deriveTextClipName(patch.textContent)
+        : clip.name;
+
+  const updatedClip: Clip = {
+    ...clip,
+    ...patch,
+    name: nextName,
+    ...(nextTransform !== undefined ? { transform: nextTransform } : {}),
+    ...(nextTextStyle !== undefined ? { textStyle: nextTextStyle } : {}),
+    ...(nextTextContent !== undefined ? { textContent: nextTextContent } : {}),
+  };
+
+  if (
+    updatedClip.name === clip.name &&
+    updatedClip.startMs === clip.startMs &&
+    updatedClip.durationMs === clip.durationMs &&
+    updatedClip.muted === clip.muted &&
+    updatedClip.volume === clip.volume &&
+    updatedClip.pan === clip.pan &&
+    updatedClip.fadeInSec === clip.fadeInSec &&
+    updatedClip.fadeOutSec === clip.fadeOutSec &&
+    updatedClip.playbackRate === clip.playbackRate &&
+    updatedClip.textContent === clip.textContent &&
+    transformEqual(updatedClip.transform, clip.transform) &&
+    textStyleEqual(updatedClip.textStyle, clip.textStyle)
+  ) {
+    return false;
+  }
+
+  recordHistoryIfUnbatched();
+
+  const nextTracks = state.tracks.map((t) =>
+    t.id === track.id
+      ? {
+          ...t,
+          clips: t.clips.map((c) => (c.id === clipId ? updatedClip : c)),
+        }
+      : t,
+  );
+
+  emit({ ...state, tracks: nextTracks });
+  return true;
 }
 
 export function subscribeTimelineStore(listener: () => void): () => void {
