@@ -158,7 +158,7 @@ function clampUnit(value: number): number {
 }
 
 function clampPlaybackRate(rate?: number): number {
-  if (typeof rate !== 'number' || !Number.isFinite(rate)) return 1;
+  if (typeof rate !== 'number' || !Number.isFinite(rate) || rate <= 0) return 1;
   return Math.min(MAX_PLAYBACK_RATE, Math.max(MIN_PLAYBACK_RATE, rate));
 }
 
@@ -200,15 +200,32 @@ function buildVisualTransform(
   transform: Transform | undefined,
   projectWidth: number,
   projectHeight: number,
-): { transform: string; opacity: number } {
+): { transform?: string; opacity?: number } {
   const t: Transform = { ...DEFAULT_TRANSFORM, ...(transform ?? {}) };
+  const x = Number.isFinite(t.x) ? t.x : 0;
+  const y = Number.isFinite(t.y) ? t.y : 0;
+  const rotation = Number.isFinite(t.rotation) ? t.rotation : 0;
+  const scaleX = Number.isFinite(t.scaleX) ? t.scaleX : 1;
+  const scaleY = Number.isFinite(t.scaleY) ? t.scaleY : 1;
+  const opacity = clampUnit(t.opacity);
+
+  const isIdentity =
+    Math.abs(x) < 1e-4 &&
+    Math.abs(y) < 1e-4 &&
+    Math.abs(rotation) < 1e-4 &&
+    Math.abs(scaleX - 1) < 1e-4 &&
+    Math.abs(scaleY - 1) < 1e-4;
+
   const safeW = projectWidth > 0 ? projectWidth : 1920;
   const safeH = projectHeight > 0 ? projectHeight : 1080;
-  const txPct = (t.x / safeW) * 100;
-  const tyPct = (t.y / safeH) * 100;
+  const txPct = (x / safeW) * 100;
+  const tyPct = (y / safeH) * 100;
+
   return {
-    transform: `translate(${txPct}%, ${tyPct}%) rotate(${t.rotation}deg) scale(${t.scaleX}, ${t.scaleY})`,
-    opacity: clampUnit(t.opacity),
+    transform: isIdentity
+      ? undefined
+      : `translate(${txPct}%, ${tyPct}%) rotate(${rotation}deg) scale(${scaleX}, ${scaleY})`,
+    opacity: opacity < 1 - 1e-4 ? opacity : undefined,
   };
 }
 
@@ -466,11 +483,15 @@ export function PreviewMonitor({
   const handleVideoLoadedMetadata = useCallback(() => {
     const video = videoRef.current;
     if (!video) return;
-    video.playbackRate = activePlaybackRate;
-    try {
-      video.currentTime = targetSourceSec;
-    } catch {
-      // Ignore if seeking is not yet permitted.
+    if (Math.abs(video.playbackRate - activePlaybackRate) > 0.001) {
+      video.playbackRate = activePlaybackRate;
+    }
+    if (Math.abs(video.currentTime - targetSourceSec) > 0.015) {
+      try {
+        video.currentTime = targetSourceSec;
+      } catch {
+        // Ignore if seeking is not yet permitted.
+      }
     }
     if (isPlaying) {
       video.play().catch(() => {
@@ -658,33 +679,40 @@ export function PreviewMonitor({
                   display: 'block',
                   filter: 'none',
                   userSelect: 'none',
-                  transformOrigin: 'center center',
+                  transformOrigin: activeVisualTransform?.transform ? 'center center' : undefined,
                   transform: activeVisualTransform?.transform,
                   opacity: activeVisualTransform?.opacity,
                 }}
               />
             ) : (
-              <video
-                key={activeVisual.sourcePath}
-                ref={videoRef}
-                src={activeVisual.src}
-                playsInline
-                preload="auto"
-                muted={muted || activeVisual.track.muted || Boolean(activeVisual.clip.muted)}
-                onLoadedMetadata={handleVideoLoadedMetadata}
-                onError={(e) => handleVideoError(activeVisual, e.currentTarget.error)}
+              <div
                 style={{
                   width: '100%',
                   height: '100%',
-                  objectFit: 'contain',
-                  display: 'block',
-                  filter: 'none',
-                  backgroundColor: '#000000',
-                  transformOrigin: 'center center',
+                  transformOrigin: activeVisualTransform?.transform ? 'center center' : undefined,
                   transform: activeVisualTransform?.transform,
                   opacity: activeVisualTransform?.opacity,
                 }}
-              />
+              >
+                <video
+                  key={activeVisual.sourcePath}
+                  ref={videoRef}
+                  src={activeVisual.src}
+                  playsInline
+                  preload="auto"
+                  muted={muted || activeVisual.track.muted || Boolean(activeVisual.clip.muted)}
+                  onLoadedMetadata={handleVideoLoadedMetadata}
+                  onError={(e) => handleVideoError(activeVisual, e.currentTarget.error)}
+                  style={{
+                    width: '100%',
+                    height: '100%',
+                    objectFit: 'contain',
+                    display: 'block',
+                    filter: 'none',
+                    backgroundColor: '#000000',
+                  }}
+                />
+              </div>
             )
           ) : hasLoadError && activeVisual && mediaError ? (
             <div className="preview-empty">

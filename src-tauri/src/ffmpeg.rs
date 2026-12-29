@@ -669,7 +669,10 @@ fn build_ffmpeg_export_args(
                 }
                 Some(clip) => {
                     let clip_path = clip.path.trim().to_string();
-                    let seg_kind = if clip.kind.eq_ignore_ascii_case("image") {
+                    let is_image_ext = extension_lower(Path::new(&clip_path))
+                        .map(|ext| IMAGE_EXTENSIONS.contains(&ext.as_str()))
+                        .unwrap_or(false);
+                    let seg_kind = if clip.kind.eq_ignore_ascii_case("image") || is_image_ext {
                         VideoSegmentKind::Image
                     } else {
                         VideoSegmentKind::Video
@@ -681,10 +684,24 @@ fn build_ffmpeg_export_args(
                         VideoSegmentKind::Image => {
                             input_args.push("-loop".to_string());
                             input_args.push("1".to_string());
+                            input_args.push("-framerate".to_string());
+                            input_args.push(fps_str.clone());
                             input_args.push("-t".to_string());
                             input_args.push(seg_dur_s.clone());
                             input_args.push("-i".to_string());
                             input_args.push(clip_path);
+
+                            let bg_label = format!("[bg{seg_idx}]");
+                            let fg_label = format!("[fg{seg_idx}]");
+                            filter_parts.push(format!(
+                                "color=c=black:s={width}x{height}:r={fps_str}:d={seg_dur_s},setsar=1,format=yuv420p{bg_label}"
+                            ));
+                            filter_parts.push(format!(
+                                "[{in_idx}:v]trim=start=0:duration={seg_dur_s},setpts=PTS-STARTPTS,scale={width}:{height}:force_original_aspect_ratio=decrease:out_range=tv,fps={fps_str},setsar=1{fg_label}"
+                            ));
+                            filter_parts.push(format!(
+                                "{bg_label}{fg_label}overlay=(W-w)/2:(H-h)/2:eof_action=repeat,setsar=1,format=yuv420p{seg_label}"
+                            ));
                         }
                         VideoSegmentKind::Video => {
                             let seg_in_ms = clip
@@ -702,12 +719,12 @@ fn build_ffmpeg_export_args(
                                 duration_ms: seg_dur_ms,
                                 input_idx: in_idx,
                             });
+
+                            filter_parts.push(format!(
+                                "[{in_idx}:v]trim=start=0:duration={seg_dur_s},setpts=PTS-STARTPTS,scale={width}:{height}:force_original_aspect_ratio=decrease:out_range=tv,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black,fps={fps_str},setsar=1,format=yuv420p{seg_label}"
+                            ));
                         }
                     }
-
-                    filter_parts.push(format!(
-                        "[{in_idx}:v]trim=start=0:duration={seg_dur_s},setpts=PTS-STARTPTS,scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black,fps={fps_str},setsar=1,format=yuv420p{seg_label}"
-                    ));
                 }
             }
 
@@ -716,11 +733,11 @@ fn build_ffmpeg_export_args(
 
         if video_seg_labels.len() == 1 {
             let only = &video_seg_labels[0];
-            filter_parts.push(format!("{only}null[vout]"));
+            filter_parts.push(format!("{only}format=yuv420p[vout]"));
         } else {
             let joined = video_seg_labels.join("");
             filter_parts.push(format!(
-                "{joined}concat=n={}:v=1:a=0[vout]",
+                "{joined}concat=n={}:v=1:a=0,format=yuv420p[vout]",
                 video_seg_labels.len()
             ));
         }
@@ -807,6 +824,8 @@ fn build_ffmpeg_export_args(
         "20".to_string(),
         "-pix_fmt".to_string(),
         "yuv420p".to_string(),
+        "-color_range".to_string(),
+        "tv".to_string(),
         "-r".to_string(),
         fps_str,
         "-c:a".to_string(),
