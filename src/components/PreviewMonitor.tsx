@@ -95,6 +95,24 @@ interface ActiveVisual {
   src: string;
 }
 
+interface MediaLoadError {
+  sourcePath: string;
+  src: string;
+  reason: string;
+}
+
+function describeVideoError(error: MediaError | null): string {
+  if (!error) return 'video load failed';
+  const labels: Record<number, string> = {
+    1: 'MEDIA_ERR_ABORTED',
+    2: 'MEDIA_ERR_NETWORK',
+    3: 'MEDIA_ERR_DECODE',
+    4: 'MEDIA_ERR_SRC_NOT_SUPPORTED',
+  };
+  const label = labels[error.code] ?? `code ${error.code}`;
+  return error.message ? `${label}: ${error.message}` : label;
+}
+
 function findActiveVisual(
   tracks: Track[],
   playheadMs: number,
@@ -210,7 +228,7 @@ export function PreviewMonitor({
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [muted, setMuted] = useState(false);
-  const [mediaErrorPath, setMediaErrorPath] = useState<string | null>(null);
+  const [mediaError, setMediaError] = useState<MediaLoadError | null>(null);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const seekBarRef = useRef<HTMLDivElement | null>(null);
@@ -253,8 +271,8 @@ export function PreviewMonitor({
 
   // Reset media error notice whenever active source changes.
   useEffect(() => {
-    setMediaErrorPath(null);
-  }, [activeVisual?.sourcePath]);
+    setMediaError(null);
+  }, [activeVisual?.sourcePath, activeVisual?.src]);
 
   // Stop playback if timeline becomes empty.
   useEffect(() => {
@@ -465,8 +483,39 @@ export function PreviewMonitor({
     }
   };
 
+  const handleImageError = useCallback((visual: ActiveVisual) => {
+    const reason =
+      visual.src === visual.sourcePath
+        ? 'image load failed (raw path fallback)'
+        : 'image load failed';
+    console.error('[PreviewMonitor] Failed to load preview media:', {
+      kind: visual.mediaKind,
+      sourcePath: visual.sourcePath,
+      src: visual.src,
+      reason,
+    });
+    setMediaError({ sourcePath: visual.sourcePath, src: visual.src, reason });
+  }, []);
+
+  const handleVideoError = useCallback(
+    (visual: ActiveVisual, error: MediaError | null) => {
+      const reason = describeVideoError(error);
+      console.error('[PreviewMonitor] Failed to load preview media:', {
+        kind: visual.mediaKind,
+        sourcePath: visual.sourcePath,
+        src: visual.src,
+        reason,
+      });
+      setMediaError({ sourcePath: visual.sourcePath, src: visual.src, reason });
+    },
+    [],
+  );
+
   const hasLoadError =
-    activeVisual !== null && mediaErrorPath === activeVisual.sourcePath;
+    activeVisual !== null &&
+    mediaError !== null &&
+    mediaError.sourcePath === activeVisual.sourcePath &&
+    mediaError.src === activeVisual.src;
 
   return (
     <section className="panel preview-panel" aria-label="Preview Monitor">
@@ -488,7 +537,7 @@ export function PreviewMonitor({
                 src={activeVisual.src}
                 alt={activeVisual.clip.name}
                 draggable={false}
-                onError={() => setMediaErrorPath(activeVisual.sourcePath)}
+                onError={() => handleImageError(activeVisual)}
                 style={{
                   width: '100%',
                   height: '100%',
@@ -507,7 +556,7 @@ export function PreviewMonitor({
                 preload="auto"
                 muted={muted || activeVisual.track.muted || Boolean(activeVisual.clip.muted)}
                 onLoadedMetadata={handleVideoLoadedMetadata}
-                onError={() => setMediaErrorPath(activeVisual.sourcePath)}
+                onError={(e) => handleVideoError(activeVisual, e.currentTarget.error)}
                 style={{
                   width: '100%',
                   height: '100%',
@@ -518,7 +567,7 @@ export function PreviewMonitor({
                 }}
               />
             )
-          ) : hasLoadError && activeVisual ? (
+          ) : hasLoadError && activeVisual && mediaError ? (
             <div className="preview-empty">
               <span className="empty-heading">Preview Unavailable</span>
               <span
@@ -532,6 +581,22 @@ export function PreviewMonitor({
                 title={activeVisual.sourcePath}
               >
                 {activeVisual.clip.name}
+              </span>
+              <span
+                style={{
+                  maxWidth: 'min(90%, 420px)',
+                  fontSize: '10px',
+                  lineHeight: 1.35,
+                  color: 'var(--color-text-muted)',
+                  opacity: 0.8,
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                  textAlign: 'center',
+                }}
+                title={`${mediaError.reason}\n${mediaError.src}`}
+              >
+                {mediaError.reason} · {mediaError.src}
               </span>
             </div>
           ) : (
