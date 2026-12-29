@@ -918,6 +918,52 @@ export function rippleDeleteSelectedClip(): boolean {
   return rippleDeleteClip(state.selectedClipId);
 }
 
+export function duplicateClip(clipId: string): Clip | null {
+  const location = findClipLocation(state.tracks, clipId);
+  if (!location) return null;
+  if (location.track.locked) {
+    showToast(`${location.track.name} はロックされているため複製できません`, 'info');
+    return null;
+  }
+
+  recordHistoryIfUnbatched();
+
+  const { clip, track } = location;
+  const preferredStartMs = clip.startMs + clip.durationMs;
+  const startMs = !hasOverlap(track.clips, preferredStartMs, clip.durationMs)
+    ? preferredStartMs
+    : track.clips.reduce(
+        (maxEnd, c) => Math.max(maxEnd, c.startMs + c.durationMs),
+        0,
+      );
+
+  const duplicated: Clip = {
+    ...clip,
+    id: createId('clip', nextClipSeq++),
+    startMs,
+  };
+
+  const nextTracks = state.tracks.map((t) =>
+    t.id === track.id
+      ? { ...t, clips: sortClips([...t.clips, duplicated]) }
+      : t,
+  );
+
+  emit({
+    ...state,
+    tracks: nextTracks,
+    selectedTrackId: track.id,
+    selectedClipId: duplicated.id,
+  });
+
+  return duplicated;
+}
+
+export function duplicateSelectedClip(): Clip | null {
+  if (!state.selectedClipId) return null;
+  return duplicateClip(state.selectedClipId);
+}
+
 export function useTimelineStore(): TimelineStoreState {
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
