@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -9,6 +10,7 @@ import {
   type ReactNode,
   type WheelEvent as ReactWheelEvent,
 } from 'react';
+import { createPortal } from 'react-dom';
 import { convertFileSrc } from '@tauri-apps/api/core';
 import type { Clip, MediaAsset, Track, TrackKind } from '../types/project';
 import { getMediaState, useMediaStore } from '../store/mediaStore';
@@ -321,6 +323,10 @@ const CLIP_VERTICAL_PADDING = 4;
 const TRIM_HANDLE_PX = 6;
 const SNAP_THRESHOLD_PX = 8;
 const TIMELINE_TAIL_PADDING_PX = 220;
+const ADD_MENU_GAP_PX = 4;
+const VIEWPORT_MARGIN_PX = 8;
+const ADD_MENU_MIN_WIDTH_PX = 120;
+const ADD_MENU_ESTIMATED_HEIGHT_PX = 120;
 
 const TRACK_COLOR_VAR: Record<TrackKind, string> = {
   video: '--color-track-video',
@@ -1109,6 +1115,10 @@ export function Timeline() {
   } = useMediaStore();
 
   const [addMenuOpen, setAddMenuOpen] = useState(false);
+  const [addMenuPos, setAddMenuPos] = useState<{
+    top: number;
+    left: number;
+  } | null>(null);
   const [contextMenu, setContextMenu] = useState<ClipContextMenuState | null>(
     null,
   );
@@ -1116,6 +1126,8 @@ export function Timeline() {
   const [cursorStyle, setCursorStyle] = useState<string>('default');
 
   const addMenuRef = useRef<HTMLDivElement>(null);
+  const addButtonRef = useRef<HTMLButtonElement>(null);
+  const addMenuPopupRef = useRef<HTMLDivElement>(null);
   const contextMenuRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const trackHeadersScrollRef = useRef<HTMLDivElement>(null);
@@ -1291,20 +1303,94 @@ export function Timeline() {
     };
   }, []);
 
-  // Close add-track dropdown on outside click
+  const updateAddMenuPosition = useCallback(() => {
+    const buttonEl = addButtonRef.current;
+    if (!buttonEl) return;
+
+    const btnRect = buttonEl.getBoundingClientRect();
+    const popupRect = addMenuPopupRef.current?.getBoundingClientRect();
+    const menuW = popupRect?.width ?? ADD_MENU_MIN_WIDTH_PX;
+    const menuH = popupRect?.height ?? ADD_MENU_ESTIMATED_HEIGHT_PX;
+
+    const maxLeft = Math.max(
+      VIEWPORT_MARGIN_PX,
+      window.innerWidth - menuW - VIEWPORT_MARGIN_PX,
+    );
+    const left = Math.max(
+      VIEWPORT_MARGIN_PX,
+      Math.min(btnRect.left, maxLeft),
+    );
+
+    const spaceBelow = window.innerHeight - btnRect.bottom - VIEWPORT_MARGIN_PX;
+    const spaceAbove = btnRect.top - VIEWPORT_MARGIN_PX;
+    const openAbove =
+      spaceBelow < menuH + ADD_MENU_GAP_PX && spaceAbove > spaceBelow;
+    const rawTop = openAbove
+      ? btnRect.top - menuH - ADD_MENU_GAP_PX
+      : btnRect.bottom + ADD_MENU_GAP_PX;
+    const maxTop = Math.max(
+      VIEWPORT_MARGIN_PX,
+      window.innerHeight - menuH - VIEWPORT_MARGIN_PX,
+    );
+    const top = Math.max(
+      VIEWPORT_MARGIN_PX,
+      Math.min(rawTop, maxTop),
+    );
+
+    setAddMenuPos((prev) =>
+      prev && prev.top === top && prev.left === left ? prev : { top, left },
+    );
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!addMenuOpen) return;
+    updateAddMenuPosition();
+  }, [addMenuOpen, updateAddMenuPosition]);
+
+  // Close add-track dropdown on outside click, Escape, or blur, and keep it anchored
   useEffect(() => {
     if (!addMenuOpen) return;
+
     const handlePointerDown = (e: PointerEvent) => {
+      const target = e.target as Node;
       if (
-        addMenuRef.current &&
-        !addMenuRef.current.contains(e.target as Node)
+        addMenuRef.current?.contains(target) ||
+        addMenuPopupRef.current?.contains(target)
       ) {
-        setAddMenuOpen(false);
+        return;
       }
+      setAddMenuOpen(false);
     };
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      e.stopPropagation();
+      setAddMenuOpen(false);
+      addButtonRef.current?.focus();
+    };
+
+    const handleViewportChange = () => {
+      updateAddMenuPosition();
+    };
+
+    const handleBlur = () => {
+      setAddMenuOpen(false);
+    };
+
     window.addEventListener('pointerdown', handlePointerDown);
-    return () => window.removeEventListener('pointerdown', handlePointerDown);
-  }, [addMenuOpen]);
+    window.addEventListener('keydown', handleKeyDown, true);
+    window.addEventListener('resize', handleViewportChange);
+    window.addEventListener('scroll', handleViewportChange, true);
+    window.addEventListener('blur', handleBlur);
+    return () => {
+      window.removeEventListener('pointerdown', handlePointerDown);
+      window.removeEventListener('keydown', handleKeyDown, true);
+      window.removeEventListener('resize', handleViewportChange);
+      window.removeEventListener('scroll', handleViewportChange, true);
+      window.removeEventListener('blur', handleBlur);
+    };
+  }, [addMenuOpen, updateAddMenuPosition]);
 
   // Close clip context menu on outside click, resize, or blur
   useEffect(() => {
@@ -1777,9 +1863,20 @@ export function Timeline() {
     setTool(current.tool === 'split' ? 'select' : 'split');
   };
 
+  const handleToggleAddMenu = () => {
+    if (addMenuOpen) {
+      setAddMenuOpen(false);
+      setAddMenuPos(null);
+      return;
+    }
+    setContextMenu(null);
+    setAddMenuOpen(true);
+  };
+
   const handleAddTrack = (kind: TrackKind) => {
     addTrack(kind);
     setAddMenuOpen(false);
+    setAddMenuPos(null);
   };
 
   const handleContextAction = (action: () => void) => {
@@ -1928,11 +2025,12 @@ export function Timeline() {
           <span className="toolbar-divider" aria-hidden="true" />
           <div ref={addMenuRef} style={{ position: 'relative', flexShrink: 0 }}>
             <button
+              ref={addButtonRef}
               type="button"
               id="btn-track-add"
               aria-haspopup="menu"
               aria-expanded={addMenuOpen}
-              onClick={() => setAddMenuOpen((open) => !open)}
+              onClick={handleToggleAddMenu}
               style={{
                 display: 'inline-flex',
                 alignItems: 'center',
@@ -1953,64 +2051,69 @@ export function Timeline() {
               <span>＋ トラック追加</span>
             </button>
 
-            {addMenuOpen && (
-              <div
-                role="menu"
-                aria-label="トラック種別を選択"
-                style={{
-                  position: 'absolute',
-                  top: 'calc(100% + 4px)',
-                  left: 0,
-                  zIndex: 50,
-                  minWidth: '120px',
-                  padding: '2px',
-                  border: 'var(--border-default)',
-                  borderRadius: 'var(--radius-xs)',
-                  backgroundColor: 'var(--color-panel-elevated)',
-                  display: 'flex',
-                  flexDirection: 'column',
-                }}
-              >
-                {ADD_TRACK_OPTIONS.map((option) => (
-                  <button
-                    key={option.kind}
-                    type="button"
-                    role="menuitem"
-                    onClick={() => handleAddTrack(option.kind)}
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: 'var(--space-2)',
-                      width: '100%',
-                      padding: '6px var(--space-2)',
-                      fontSize: 'var(--text-xs)',
-                      color: 'var(--color-text-primary)',
-                      textAlign: 'left',
-                      borderRadius: 'var(--radius-xs)',
-                    }}
-                    onMouseEnter={(e) => {
-                      e.currentTarget.style.backgroundColor =
-                        'var(--color-surface-hover)';
-                    }}
-                    onMouseLeave={(e) => {
-                      e.currentTarget.style.backgroundColor = 'transparent';
-                    }}
-                  >
-                    <span
-                      aria-hidden="true"
+            {addMenuOpen &&
+              createPortal(
+                <div
+                  ref={addMenuPopupRef}
+                  role="menu"
+                  aria-label="トラック種別を選択"
+                  style={{
+                    position: 'fixed',
+                    top: `${addMenuPos?.top ?? 0}px`,
+                    left: `${addMenuPos?.left ?? 0}px`,
+                    zIndex: 1000,
+                    minWidth: `${ADD_MENU_MIN_WIDTH_PX}px`,
+                    padding: '2px',
+                    border: '1px solid var(--color-border, #262626)',
+                    borderRadius: 'var(--radius-xs)',
+                    backgroundColor: 'var(--color-panel, #121212)',
+                    color: 'var(--color-text-primary)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    visibility: addMenuPos ? 'visible' : 'hidden',
+                  }}
+                >
+                  {ADD_TRACK_OPTIONS.map((option) => (
+                    <button
+                      key={option.kind}
+                      type="button"
+                      role="menuitem"
+                      onClick={() => handleAddTrack(option.kind)}
                       style={{
-                        width: '8px',
-                        height: '8px',
-                        borderRadius: '1px',
-                        backgroundColor: `var(${TRACK_COLOR_VAR[option.kind]})`,
-                        flexShrink: 0,
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 'var(--space-2)',
+                        width: '100%',
+                        padding: '6px var(--space-2)',
+                        fontSize: 'var(--text-xs)',
+                        color: 'var(--color-text-primary)',
+                        textAlign: 'left',
+                        borderRadius: 'var(--radius-xs)',
                       }}
-                    />
-                    <span>{option.label}</span>
-                  </button>
-                ))}
-              </div>
-            )}
+                      onMouseEnter={(e) => {
+                        e.currentTarget.style.backgroundColor =
+                          'var(--color-surface-hover)';
+                      }}
+                      onMouseLeave={(e) => {
+                        e.currentTarget.style.backgroundColor = 'transparent';
+                      }}
+                    >
+                      <span
+                        aria-hidden="true"
+                        style={{
+                          width: '8px',
+                          height: '8px',
+                          borderRadius: '1px',
+                          backgroundColor: `var(${TRACK_COLOR_VAR[option.kind]})`,
+                          flexShrink: 0,
+                        }}
+                      />
+                      <span>{option.label}</span>
+                    </button>
+                  ))}
+                </div>,
+                document.body,
+              )}
           </div>
         </div>
 
