@@ -15,6 +15,7 @@ import { convertFileSrc } from '@tauri-apps/api/core';
 import type { Clip, MediaAsset, Track, TrackKind } from '../types/project';
 import { getMediaState, useMediaStore } from '../store/mediaStore';
 import {
+  addTextClip,
   addTrack,
   beginHistoryBatch,
   commitHistoryBatch,
@@ -217,6 +218,26 @@ function RippleDeleteIcon({ size = 13 }: { size?: number }) {
       <path d="M8.5 5L5.5 8L8.5 11" />
       <path d="M11 3.5L13.5 6" />
       <path d="M13.5 3.5L11 6" />
+    </svg>
+  );
+}
+
+function TextIcon({ size = 13 }: { size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.4}
+      strokeLinecap="square"
+      strokeLinejoin="miter"
+      aria-hidden="true"
+    >
+      <path d="M3 3.5H13" />
+      <path d="M8 3.5V12.5" />
+      <path d="M5.5 12.5H10.5" />
     </svg>
   );
 }
@@ -2052,6 +2073,16 @@ export function Timeline({ radialOpen = false }: TimelineProps = {}) {
             icon={<MagnetIcon size={13} />}
             active={snapEnabled}
             onClick={toggleSnap}
+          />
+          <span className="toolbar-divider" aria-hidden="true" />
+          <ToolbarButton
+            id="btn-add-text"
+            label="テキスト追加"
+            title="再生ヘッド位置の T1 にテキストを追加"
+            icon={<TextIcon size={13} />}
+            onClick={() => {
+              addTextClip();
+            }}
           />
           <span className="toolbar-divider" aria-hidden="true" />
           <div ref={addMenuRef} style={{ position: 'relative', flexShrink: 0 }}>

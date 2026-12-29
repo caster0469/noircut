@@ -10,11 +10,22 @@ import {
 import { convertFileSrc } from '@tauri-apps/api/core';
 import { useMediaStore } from '../store/mediaStore';
 import {
+  DEFAULT_TEXT_STYLE,
+  DEFAULT_TRANSFORM,
+  MAX_PLAYBACK_RATE,
+  MIN_PLAYBACK_RATE,
   getTimelineState,
   setPlayheadMs,
   useTimelineStore,
 } from '../store/timelineStore';
-import type { Clip, MediaAsset, MediaKind, Track } from '../types/project';
+import type {
+  Clip,
+  MediaAsset,
+  MediaKind,
+  TextStyle,
+  Track,
+  Transform,
+} from '../types/project';
 import { PlayIcon, SkipBackIcon, SkipForwardIcon, VolumeIcon } from './Icons';
 
 interface PreviewMonitorProps {
@@ -142,6 +153,65 @@ function findActiveVisual(
   return null;
 }
 
+function clampUnit(value: number): number {
+  return Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : 1;
+}
+
+function clampPlaybackRate(rate?: number): number {
+  if (typeof rate !== 'number' || !Number.isFinite(rate)) return 1;
+  return Math.min(MAX_PLAYBACK_RATE, Math.max(MIN_PLAYBACK_RATE, rate));
+}
+
+function computeFadeGain(clip: Clip, playheadMs: number): number {
+  const elapsedSec = Math.max(0, (playheadMs - clip.startMs) / 1000);
+  const remainingSec = Math.max(
+    0,
+    (clip.startMs + clip.durationMs - playheadMs) / 1000,
+  );
+  let gain = 1;
+  const fadeIn = clip.fadeInSec ?? 0;
+  const fadeOut = clip.fadeOutSec ?? 0;
+  if (fadeIn > 0 && elapsedSec < fadeIn) {
+    gain = Math.min(gain, elapsedSec / fadeIn);
+  }
+  if (fadeOut > 0 && remainingSec < fadeOut) {
+    gain = Math.min(gain, remainingSec / fadeOut);
+  }
+  return Math.max(0, Math.min(1, gain));
+}
+
+function findActiveTextClips(tracks: Track[], playheadMs: number): Clip[] {
+  const ordered = [...tracks]
+    .filter((t) => t.kind === 'text' && !t.hidden)
+    .sort((a, b) => b.order - a.order);
+
+  const active: Clip[] = [];
+  for (const track of ordered) {
+    for (const clip of track.clips) {
+      if (playheadMs >= clip.startMs && playheadMs < clip.startMs + clip.durationMs) {
+        active.push(clip);
+      }
+    }
+  }
+  return active;
+}
+
+function buildVisualTransform(
+  transform: Transform | undefined,
+  projectWidth: number,
+  projectHeight: number,
+): { transform: string; opacity: number } {
+  const t: Transform = { ...DEFAULT_TRANSFORM, ...(transform ?? {}) };
+  const safeW = projectWidth > 0 ? projectWidth : 1920;
+  const safeH = projectHeight > 0 ? projectHeight : 1080;
+  const txPct = (t.x / safeW) * 100;
+  const tyPct = (t.y / safeH) * 100;
+  return {
+    transform: `translate(${txPct}%, ${tyPct}%) rotate(${t.rotation}deg) scale(${t.scaleX}, ${t.scaleY})`,
+    opacity: clampUnit(t.opacity),
+  };
+}
+
 function PauseIcon({ size = 12 }: { size?: number }) {
   return (
     <svg
@@ -231,10 +301,31 @@ export function PreviewMonitor({
   const [mediaError, setMediaError] = useState<MediaLoadError | null>(null);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const frameRef = useRef<HTMLDivElement | null>(null);
   const seekBarRef = useRef<HTMLDivElement | null>(null);
   const draggingSeekRef = useRef(false);
   const lastTickRef = useRef<number | null>(null);
   const totalDurationRef = useRef(0);
+  const [frameSize, setFrameSize] = useState<{ w: number; h: number }>({
+    w: 640,
+    h: 360,
+  });
+
+  useEffect(() => {
+    const el = frameRef.current;
+    if (!el) return;
+    const update = () => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        setFrameSize({ w: rect.width, h: rect.height });
+      }
+    };
+    update();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(update);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
 
   const assetByPath = useMemo(() => {
     const map = new Map<string, MediaAsset>();
@@ -252,12 +343,22 @@ export function PreviewMonitor({
     [tracks, playheadMs, assetByPath],
   );
 
+  const activeTextClips = useMemo(
+    () => findActiveTextClips(tracks, playheadMs),
+    [tracks, playheadMs],
+  );
+
+  const activePlaybackRate = useMemo(
+    () => clampPlaybackRate(activeVisual?.clip.playbackRate),
+    [activeVisual?.clip.playbackRate],
+  );
+
   const targetSourceSec = useMemo(() => {
     if (!activeVisual || activeVisual.mediaKind !== 'video') return 0;
     const inMs = activeVisual.clip.sourceInMs ?? 0;
     const offsetMs = playheadMs - activeVisual.clip.startMs;
-    return Math.max(0, (inMs + offsetMs) / 1000);
-  }, [activeVisual, playheadMs]);
+    return Math.max(0, (inMs + offsetMs * activePlaybackRate) / 1000);
+  }, [activeVisual, playheadMs, activePlaybackRate]);
 
   const safeFps = Number.isFinite(fps) && fps > 0 ? fps : 30;
   const computedResolutionLabel = resolutionLabel ?? `${width} × ${height} · ${safeFps}fps`;
@@ -325,12 +426,17 @@ export function PreviewMonitor({
     const clipMuted = Boolean(activeVisual.track.muted || activeVisual.clip.muted);
     video.muted = muted || clipMuted;
     const rawVol = activeVisual.clip.volume ?? 1;
-    video.volume = Number.isFinite(rawVol) ? Math.min(1, Math.max(0, rawVol)) : 1;
+    const fadeGain = computeFadeGain(activeVisual.clip, playheadMs);
+    const effectiveVol = Number.isFinite(rawVol) ? rawVol * fadeGain : fadeGain;
+    video.volume = Math.min(1, Math.max(0, effectiveVol));
+    if (Math.abs(video.playbackRate - activePlaybackRate) > 0.001) {
+      video.playbackRate = activePlaybackRate;
+    }
 
     const drift = Math.abs(video.currentTime - targetSourceSec);
     if (video.readyState >= 1) {
       if (isPlaying) {
-        if (drift > 0.18) {
+        if (drift > 0.18 * Math.max(1, activePlaybackRate)) {
           try {
             video.currentTime = targetSourceSec;
           } catch {
@@ -355,11 +461,12 @@ export function PreviewMonitor({
     } else if (!video.paused) {
       video.pause();
     }
-  }, [activeVisual, isPlaying, muted, targetSourceSec]);
+  }, [activeVisual, activePlaybackRate, isPlaying, muted, playheadMs, targetSourceSec]);
 
   const handleVideoLoadedMetadata = useCallback(() => {
     const video = videoRef.current;
     if (!video) return;
+    video.playbackRate = activePlaybackRate;
     try {
       video.currentTime = targetSourceSec;
     } catch {
@@ -370,7 +477,7 @@ export function PreviewMonitor({
         // Ignore playback rejection.
       });
     }
-  }, [isPlaying, targetSourceSec]);
+  }, [activePlaybackRate, isPlaying, targetSourceSec]);
 
   const togglePlay = useCallback(() => {
     if (totalDurationRef.current <= 0) return;
@@ -517,6 +624,11 @@ export function PreviewMonitor({
     mediaError.sourcePath === activeVisual.sourcePath &&
     mediaError.src === activeVisual.src;
 
+  const activeVisualTransform = activeVisual
+    ? buildVisualTransform(activeVisual.clip.transform, width, height)
+    : null;
+  const frameScale = height > 0 ? frameSize.h / height : 1 / 3;
+
   return (
     <section className="panel preview-panel" aria-label="Preview Monitor">
       <div className="panel-header">
@@ -526,6 +638,7 @@ export function PreviewMonitor({
 
       <div className="preview-stage">
         <div
+          ref={frameRef}
           className="preview-frame"
           id="preview-monitor-frame"
           style={{ overflow: 'hidden' }}
@@ -545,6 +658,9 @@ export function PreviewMonitor({
                   display: 'block',
                   filter: 'none',
                   userSelect: 'none',
+                  transformOrigin: 'center center',
+                  transform: activeVisualTransform?.transform,
+                  opacity: activeVisualTransform?.opacity,
                 }}
               />
             ) : (
@@ -564,6 +680,9 @@ export function PreviewMonitor({
                   display: 'block',
                   filter: 'none',
                   backgroundColor: '#000000',
+                  transformOrigin: 'center center',
+                  transform: activeVisualTransform?.transform,
+                  opacity: activeVisualTransform?.opacity,
                 }}
               />
             )
@@ -605,6 +724,75 @@ export function PreviewMonitor({
               <span className="preview-empty-ratio">16 : 9</span>
             </div>
           )}
+
+          {activeTextClips.map((textClip) => {
+            const text = textClip.textContent ?? '';
+            if (!text) return null;
+            const style: TextStyle = {
+              ...DEFAULT_TEXT_STYLE,
+              ...(textClip.textStyle ?? {}),
+            };
+            const t: Transform = {
+              ...DEFAULT_TRANSFORM,
+              ...(textClip.transform ?? {}),
+            };
+            const fontSizePx = Math.max(8, style.fontSize * frameScale);
+            const outlinePx = style.outlineEnabled
+              ? Math.max(0.5, style.outlineWidth * frameScale * 2)
+              : 0;
+            const shadowBlur = Math.max(2, 6 * frameScale);
+            const shadowOffsetY = Math.max(1, 2 * frameScale);
+            const txPct = (t.x / (width > 0 ? width : 1920)) * 100;
+            const tyPct = (t.y / (height > 0 ? height : 1080)) * 100;
+
+            return (
+              <div
+                key={textClip.id}
+                style={{
+                  position: 'absolute',
+                  inset: 0,
+                  display: 'flex',
+                  alignItems: 'flex-end',
+                  justifyContent: 'center',
+                  paddingBottom: '9%',
+                  pointerEvents: 'none',
+                  userSelect: 'none',
+                  overflow: 'hidden',
+                }}
+              >
+                <div
+                  style={{
+                    maxWidth: '90%',
+                    padding: style.backgroundEnabled ? '0.18em 0.45em' : '0',
+                    borderRadius: style.backgroundEnabled ? '0.12em' : '0',
+                    backgroundColor: style.backgroundEnabled
+                      ? style.backgroundColor
+                      : 'transparent',
+                    color: style.color,
+                    fontFamily: 'var(--font-sans)',
+                    fontSize: `${fontSizePx}px`,
+                    fontWeight: 700,
+                    lineHeight: 1.3,
+                    textAlign: 'center',
+                    whiteSpace: 'pre-wrap',
+                    wordBreak: 'break-word',
+                    WebkitTextStroke: style.outlineEnabled
+                      ? `${outlinePx}px ${style.outlineColor}`
+                      : undefined,
+                    paintOrder: style.outlineEnabled ? 'stroke fill' : undefined,
+                    textShadow: style.shadowEnabled
+                      ? `0 ${shadowOffsetY}px ${shadowBlur}px rgba(0, 0, 0, 0.85)`
+                      : 'none',
+                    opacity: clampUnit(t.opacity),
+                    transformOrigin: 'center center',
+                    transform: `translate(${txPct * (frameSize.w > 0 ? frameSize.w / 100 : 1)}px, ${tyPct * (frameSize.h > 0 ? frameSize.h / 100 : 1)}px) rotate(${t.rotation}deg) scale(${t.scaleX}, ${t.scaleY})`,
+                  }}
+                >
+                  {text}
+                </div>
+              </div>
+            );
+          })}
         </div>
       </div>
 

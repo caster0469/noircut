@@ -56,6 +56,17 @@ export interface Scene3DObject {
   properties?: Record<string, unknown>;
 }
 
+export interface TextStyle {
+  fontSize: number;
+  color: string;
+  outlineEnabled: boolean;
+  outlineColor: string;
+  outlineWidth: number;
+  shadowEnabled: boolean;
+  backgroundEnabled: boolean;
+  backgroundColor: string;
+}
+
 export interface Clip {
   id: string;
   trackId: string;
@@ -66,11 +77,16 @@ export interface Clip {
   sourcePath?: string;
   sourceInMs?: number;
   transform?: Transform;
+  playbackRate?: number;
   textContent?: string;
+  textStyle?: TextStyle;
   transcriptTokens?: TranscriptToken[];
   scene3dObjects?: Scene3DObject[];
   muted?: boolean;
   volume?: number;
+  pan?: number;
+  fadeInSec?: number;
+  fadeOutSec?: number;
 }
 
 export interface Track {
