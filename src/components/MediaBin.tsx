@@ -9,6 +9,7 @@ import {
   showToast,
   useMediaStore,
 } from '../store/mediaStore';
+import { addMediaAssetToTimeline } from '../store/timelineStore';
 import type { MediaAsset, MediaKind } from '../types/project';
 
 function formatDuration(ms: number): string {
@@ -75,6 +76,7 @@ function formatAssetTooltip(asset: MediaAsset): string {
   }
 
   lines.push(details.join(' / '));
+  lines.push('ダブルクリックまたは＋ボタンでタイムラインに追加');
   return lines.join('\n');
 }
 
@@ -298,6 +300,7 @@ export function MediaBin() {
                     aria-selected={selected}
                     title={formatAssetTooltip(asset)}
                     onClick={() => selectAsset(asset.id)}
+                    onDoubleClick={() => addMediaAssetToTimeline(asset)}
                     style={{
                       display: 'flex',
                       alignItems: 'center',
@@ -362,6 +365,24 @@ export function MediaBin() {
                         {formatAssetMeta(asset)}
                       </span>
                     </div>
+
+                    <button
+                      type="button"
+                      className="icon-button"
+                      title="Add to Timeline"
+                      aria-label={`Add ${asset.name} to timeline`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        addMediaAssetToTimeline(asset);
+                      }}
+                      style={{
+                        width: '20px',
+                        height: '20px',
+                        flexShrink: 0,
+                      }}
+                    >
+                      <PlusIcon size={12} />
+                    </button>
 
                     <button
                       type="button"

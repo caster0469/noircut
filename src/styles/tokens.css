@@ -29,6 +29,12 @@
   --color-track-bgm: #463766;
   --color-track-3d: #3E4C59;
 
+  /* Timeline canvas tokens */
+  --color-clip-selected: #FFFFFF;
+  --color-playhead: #F5F5F5;
+  --color-snap-guide: #A3A3A3;
+  --color-ruler-tick: #3A3A3A;
+
   /* Font stacks */
   --font-sans: -apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI',
     'Hiragino Sans', 'Noto Sans JP', sans-serif;
