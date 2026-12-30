@@ -49,11 +49,11 @@
 
   /* Layout metrics */
   --topbar-height: 44px;
-  --media-bin-width: 260px;
-  --inspector-width: 280px;
+  --media-bin-width: 304px;
+  --inspector-width: 296px;
   --timeline-height: 268px;
   --timeline-toolbar-height: 36px;
-  --track-header-width: 128px;
+  --track-header-width: 140px;
   --track-row-height: 40px;
   --ruler-height: 26px;
 
@@ -66,4 +66,5 @@
   --radius-none: 0px;
   --radius-xs: 2px;
   --radius-sm: 3px;
+  --radius-md: 6px;
 }

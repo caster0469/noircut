@@ -98,6 +98,21 @@ function computeTotalDurationMs(tracks: Track[]): number {
   return maxEnd;
 }
 
+function formatAspectRatio(width: number, height: number): string {
+  const w = Math.max(1, Math.round(Number.isFinite(width) && width > 0 ? width : 16));
+  const h = Math.max(1, Math.round(Number.isFinite(height) && height > 0 ? height : 9));
+  let a = w;
+  let b = h;
+  while (b !== 0) {
+    const t = b;
+    b = a % b;
+    a = t;
+  }
+  const rw = w / a;
+  const rh = h / a;
+  return rw <= 32 && rh <= 32 ? `${rw}:${rh}` : '16:9';
+}
+
 interface ActiveVisual {
   track: Track;
   clip: Clip;
@@ -828,6 +843,7 @@ export function PreviewMonitor({
       <div
         ref={seekBarRef}
         id="preview-seek-bar"
+        className="preview-seek"
         role="slider"
         tabIndex={0}
         aria-label="Preview seek bar"
@@ -841,50 +857,22 @@ export function PreviewMonitor({
         onPointerCancel={handleSeekPointerUp}
         onKeyDown={handleSeekKeyDown}
         style={{
-          position: 'relative',
-          height: '14px',
-          display: 'flex',
-          alignItems: 'center',
-          padding: '0 var(--space-3)',
-          backgroundColor: 'var(--color-panel)',
-          borderTop: 'var(--border-default)',
           cursor: totalDurationMs > 0 ? 'pointer' : 'default',
-          flexShrink: 0,
-          userSelect: 'none',
-          touchAction: 'none',
         }}
       >
-        <div
-          style={{
-            position: 'relative',
-            width: '100%',
-            height: '2px',
-            backgroundColor: 'var(--color-border)',
-          }}
-        >
+        <div className="preview-seek-track">
           <div
-            style={{
-              position: 'absolute',
-              left: 0,
-              top: 0,
-              height: '100%',
-              width: `${progressPct}%`,
-              backgroundColor: 'var(--color-text-primary)',
-            }}
+            className="preview-seek-fill"
+            style={{ width: `${progressPct}%` }}
           />
           <div
+            className="preview-seek-thumb"
             style={{
-              position: 'absolute',
               left: `${progressPct}%`,
-              top: '50%',
-              width: '8px',
-              height: '8px',
-              transform: 'translate(-50%, -50%)',
               backgroundColor:
                 totalDurationMs > 0
                   ? 'var(--color-text-primary)'
                   : 'var(--color-text-muted)',
-              borderRadius: '1px',
             }}
           />
         </div>
@@ -961,6 +949,17 @@ export function PreviewMonitor({
         </div>
 
         <div className="preview-controls-right">
+          <span
+            className="preview-ratio-badge"
+            id="preview-ratio-fit-badge"
+            title="表示比率 / フィット表示 (object-contain)"
+          >
+            <span>{formatAspectRatio(width, height)}</span>
+            <span className="preview-ratio-sep" aria-hidden="true">
+              |
+            </span>
+            <span>Fit</span>
+          </span>
           <button
             type="button"
             className="icon-button"
