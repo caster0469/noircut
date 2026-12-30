@@ -1030,6 +1030,290 @@ export function rippleDeleteSelectedClip(): boolean {
   return rippleDeleteClip(state.selectedClipId);
 }
 
+export interface SilenceInterval {
+  start: number;
+  end: number;
+}
+
+export interface TimelineRange {
+  startMs: number;
+  endMs: number;
+}
+
+export interface SilenceCutPreview {
+  ranges: TimelineRange[];
+  count: number;
+  totalCutMs: number;
+}
+
+export interface SilenceCutResult {
+  cutCount: number;
+  removedMs: number;
+}
+
+function normalizeClipPathKey(filePath: string): string {
+  return filePath.trim().replace(/\\/g, '/');
+}
+
+function getSafePlaybackRate(rate?: number): number {
+  if (typeof rate !== 'number' || !Number.isFinite(rate) || rate <= 0) {
+    return DEFAULT_PLAYBACK_RATE;
+  }
+  return Math.min(MAX_PLAYBACK_RATE, Math.max(MIN_PLAYBACK_RATE, rate));
+}
+
+export function computeSilenceCutPreview(
+  clip: Clip,
+  intervals: SilenceInterval[],
+  marginSec: number,
+): SilenceCutPreview {
+  if (!clip || clip.durationMs <= 0 || intervals.length === 0) {
+    return { ranges: [], count: 0, totalCutMs: 0 };
+  }
+
+  const rate = getSafePlaybackRate(clip.playbackRate);
+  const sourceInMs = Math.max(0, clip.sourceInMs ?? 0);
+  const clipStartMs = clip.startMs;
+  const clipEndMs = clip.startMs + clip.durationMs;
+  const safeMarginMs = Math.max(
+    0,
+    Number.isFinite(marginSec) ? Math.round(marginSec * 1000) : 0,
+  );
+
+  const raw: TimelineRange[] = [];
+  for (const interval of intervals) {
+    if (!Number.isFinite(interval.start) || !Number.isFinite(interval.end)) {
+      continue;
+    }
+    if (interval.end <= interval.start) continue;
+
+    const paddedSrcStartMs = interval.start * 1000 + safeMarginMs;
+    const paddedSrcEndMs = interval.end * 1000 - safeMarginMs;
+    if (paddedSrcEndMs <= paddedSrcStartMs) continue;
+
+    const tlStart = Math.round(
+      clipStartMs + (paddedSrcStartMs - sourceInMs) / rate,
+    );
+    const tlEnd = Math.round(
+      clipStartMs + (paddedSrcEndMs - sourceInMs) / rate,
+    );
+    const clampedStart = Math.max(clipStartMs, tlStart);
+    const clampedEnd = Math.min(clipEndMs, tlEnd);
+    if (clampedEnd - clampedStart >= 10) {
+      raw.push({ startMs: clampedStart, endMs: clampedEnd });
+    }
+  }
+
+  if (raw.length === 0) {
+    return { ranges: [], count: 0, totalCutMs: 0 };
+  }
+
+  raw.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+  const merged: TimelineRange[] = [{ ...raw[0] }];
+  for (let i = 1; i < raw.length; i++) {
+    const prev = merged[merged.length - 1];
+    const next = raw[i];
+    if (next.startMs <= prev.endMs) {
+      prev.endMs = Math.max(prev.endMs, next.endMs);
+    } else {
+      merged.push({ ...next });
+    }
+  }
+
+  const totalCutMs = merged.reduce((sum, r) => sum + (r.endMs - r.startMs), 0);
+  return {
+    ranges: merged,
+    count: merged.length,
+    totalCutMs,
+  };
+}
+
+function mapTimeThroughCuts(ms: number, cutRanges: TimelineRange[]): number {
+  let shift = 0;
+  for (const range of cutRanges) {
+    if (ms >= range.endMs) {
+      shift += range.endMs - range.startMs;
+    } else if (ms > range.startMs) {
+      shift += ms - range.startMs;
+      break;
+    } else {
+      break;
+    }
+  }
+  return Math.max(0, ms - shift);
+}
+
+function isLinkedClipForSilenceCut(
+  track: Track,
+  candidate: Clip,
+  target: Clip,
+): boolean {
+  const targetStart = target.startMs;
+  const targetEnd = target.startMs + target.durationMs;
+  const candStart = candidate.startMs;
+  const candEnd = candidate.startMs + candidate.durationMs;
+  const overlaps = candStart < targetEnd && candEnd > targetStart;
+  if (!overlaps) return false;
+
+  if (
+    candidate.sourcePath &&
+    target.sourcePath &&
+    normalizeClipPathKey(candidate.sourcePath) ===
+      normalizeClipPathKey(target.sourcePath)
+  ) {
+    return true;
+  }
+
+  const sameTimeRange =
+    Math.abs(candStart - targetStart) <= 50 &&
+    Math.abs(candEnd - targetEnd) <= 50;
+  if (sameTimeRange) {
+    return true;
+  }
+
+  return track.kind === 'video' || track.kind === 'audio';
+}
+
+function subtractAndRippleClip(
+  clip: Clip,
+  cutRanges: TimelineRange[],
+): Clip[] {
+  const clipStart = clip.startMs;
+  const clipEnd = clip.startMs + clip.durationMs;
+
+  if (clipEnd <= cutRanges[0].startMs) {
+    return [clip];
+  }
+
+  const lastCut = cutRanges[cutRanges.length - 1];
+  if (clipStart >= lastCut.endMs) {
+    const nextStart = mapTimeThroughCuts(clipStart, cutRanges);
+    return nextStart === clipStart ? [clip] : [{ ...clip, startMs: nextStart }];
+  }
+
+  const kept: TimelineRange[] = [];
+  let cursor = clipStart;
+  for (const cut of cutRanges) {
+    if (cut.endMs <= cursor) continue;
+    if (cut.startMs >= clipEnd) break;
+    if (cut.startMs > cursor) {
+      kept.push({ startMs: cursor, endMs: Math.min(cut.startMs, clipEnd) });
+    }
+    cursor = Math.max(cursor, cut.endMs);
+    if (cursor >= clipEnd) break;
+  }
+  if (cursor < clipEnd) {
+    kept.push({ startMs: cursor, endMs: clipEnd });
+  }
+
+  const significant = kept.filter((seg) => seg.endMs - seg.startMs >= 10);
+  if (significant.length === 0) {
+    return [];
+  }
+
+  const rate = getSafePlaybackRate(clip.playbackRate);
+  const wasSplit =
+    significant.length > 1 ||
+    significant[0].startMs !== clipStart ||
+    significant[0].endMs !== clipEnd;
+
+  return significant.map((seg, idx) => {
+    const nextStartMs = mapTimeThroughCuts(seg.startMs, cutRanges);
+    const nextDurationMs = seg.endMs - seg.startMs;
+    if (!wasSplit) {
+      return nextStartMs === clipStart
+        ? clip
+        : { ...clip, startMs: nextStartMs };
+    }
+
+    const base = cloneClip(clip);
+    const deltaFromStart = seg.startMs - clipStart;
+    return {
+      ...base,
+      id: idx === 0 ? clip.id : createId('clip', nextClipSeq++),
+      startMs: nextStartMs,
+      durationMs: nextDurationMs,
+      ...(clip.sourceInMs !== undefined
+        ? { sourceInMs: clip.sourceInMs + Math.round(deltaFromStart * rate) }
+        : {}),
+      ...(clip.fadeInSec !== undefined
+        ? { fadeInSec: seg.startMs === clipStart ? clip.fadeInSec : 0 }
+        : {}),
+      ...(clip.fadeOutSec !== undefined
+        ? { fadeOutSec: seg.endMs === clipEnd ? clip.fadeOutSec : 0 }
+        : {}),
+    };
+  });
+}
+
+export function cutSilenceIntervals(
+  clipId: string,
+  intervals: SilenceInterval[],
+  marginSec: number,
+): SilenceCutResult | null {
+  const location = findClipLocation(state.tracks, clipId);
+  if (!location) return null;
+  if (location.track.locked) {
+    showToast(
+      `${location.track.name} はロックされているため無音カットできません`,
+      'info',
+    );
+    return null;
+  }
+
+  const { clip: targetClip, track: targetTrack } = location;
+  const preview = computeSilenceCutPreview(targetClip, intervals, marginSec);
+  if (preview.count === 0 || preview.totalCutMs <= 0) {
+    return null;
+  }
+
+  recordHistoryIfUnbatched();
+
+  const cutRanges = preview.ranges;
+  let targetClipSurvives = false;
+
+  const nextTracks = state.tracks.map((track) => {
+    if (track.id !== targetTrack.id) {
+      if (track.locked || track.kind === 'bgm') return track;
+      const hasLinked = track.clips.some((c) =>
+        isLinkedClipForSilenceCut(track, c, targetClip),
+      );
+      if (!hasLinked) return track;
+    }
+
+    const nextClips: Clip[] = [];
+    for (const c of track.clips) {
+      const pieces = subtractAndRippleClip(c, cutRanges);
+      for (const piece of pieces) {
+        if (piece.id === targetClip.id) {
+          targetClipSurvives = true;
+        }
+        nextClips.push(piece);
+      }
+    }
+
+    return {
+      ...track,
+      clips: sortClips(nextClips),
+    };
+  });
+
+  emit({
+    ...state,
+    tracks: nextTracks,
+    selectedClipId: targetClipSurvives
+      ? targetClip.id
+      : state.selectedClipId === targetClip.id
+        ? null
+        : state.selectedClipId,
+  });
+
+  return {
+    cutCount: preview.count,
+    removedMs: preview.totalCutMs,
+  };
+}
+
 export function copyClip(clipId: string): boolean {
   const location = findClipLocation(state.tracks, clipId);
   if (!location) return false;

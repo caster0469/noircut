@@ -2057,3 +2057,144 @@ pub async fn generate_waveform(
         .await
         .map_err(|err| format!("波形生成タスクが失敗しました: {err}"))?
 }
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SilenceInterval {
+    pub start: f64,
+    pub end: f64,
+}
+
+fn parse_labeled_f64(line: &str, label: &str) -> Option<f64> {
+    let idx = line.find(label)?;
+    let rest = line[idx + label.len()..].trim_start();
+    let token_end = rest
+        .find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E')))
+        .unwrap_or(rest.len());
+    if token_end == 0 {
+        return None;
+    }
+    let val = rest[..token_end].parse::<f64>().ok()?;
+    val.is_finite().then_some(val)
+}
+
+fn parse_duration_header_sec(text: &str) -> Option<f64> {
+    for line in text.lines() {
+        let Some(idx) = line.find("Duration:") else {
+            continue;
+        };
+        let rest = line[idx + "Duration:".len()..].trim_start();
+        let token = rest.split([',', ' ']).next().unwrap_or("").trim();
+        let mut parts = token.split(':');
+        let h: f64 = parts.next()?.parse().ok()?;
+        let m: f64 = parts.next()?.parse().ok()?;
+        let s: f64 = parts.next()?.parse().ok()?;
+        if parts.next().is_some() {
+            continue;
+        }
+        let total = h * 3600.0 + m * 60.0 + s;
+        if total.is_finite() && total > 0.0 {
+            return Some(total);
+        }
+    }
+    None
+}
+
+fn parse_silencedetect_stderr(text: &str) -> Vec<SilenceInterval> {
+    let mut intervals = Vec::new();
+    let mut current_start: Option<f64> = None;
+    let total_duration = parse_duration_header_sec(text);
+
+    for line in text.lines() {
+        if let Some(start) = parse_labeled_f64(line, "silence_start:") {
+            current_start = Some(start.max(0.0));
+        }
+
+        if let Some(end) = parse_labeled_f64(line, "silence_end:") {
+            let safe_end = end.max(0.0);
+            let start_opt = current_start.take().or_else(|| {
+                parse_labeled_f64(line, "silence_duration:")
+                    .map(|dur| (safe_end - dur.max(0.0)).max(0.0))
+            });
+            if let Some(start) = start_opt {
+                if safe_end > start {
+                    intervals.push(SilenceInterval {
+                        start,
+                        end: safe_end,
+                    });
+                }
+            }
+        }
+    }
+
+    if let (Some(start), Some(end)) = (current_start, total_duration) {
+        if end > start {
+            intervals.push(SilenceInterval { start, end });
+        }
+    }
+
+    intervals
+}
+
+fn detect_silence_sync(
+    raw_path: String,
+    threshold_db: f64,
+    min_duration_sec: f64,
+) -> Result<Vec<SilenceInterval>, String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err("ファイルパスが空です".to_string());
+    }
+
+    let path = Path::new(trimmed);
+    let metadata =
+        std::fs::metadata(path).map_err(|_| "ファイルが見つかりません".to_string())?;
+    if !metadata.is_file() {
+        return Err("ファイル以外の項目は無音検出できません".to_string());
+    }
+
+    let db = if threshold_db.is_finite() {
+        threshold_db.clamp(-90.0, 0.0)
+    } else {
+        -30.0
+    };
+    let dur = if min_duration_sec.is_finite() {
+        min_duration_sec.clamp(0.05, 60.0)
+    } else {
+        0.5
+    };
+
+    let ffmpeg_path =
+        find_binary("ffmpeg").ok_or_else(|| "ffmpeg が見つかりません".to_string())?;
+
+    let filter = format!("silencedetect=noise={db:.1}dB:d={dur:.3}");
+    let mut cmd = new_command(&ffmpeg_path);
+    cmd.args(["-hide_banner", "-i"])
+        .arg(path)
+        .args(["-vn", "-af", &filter, "-f", "null", "-"]);
+
+    let output = cmd
+        .output()
+        .map_err(|err| format!("ffmpeg の実行に失敗しました: {err}"))?;
+
+    if !output.status.success() {
+        let tail = stderr_tail(&output.stderr, 4, 300);
+        return Err(format!("無音検出に失敗しました\n{tail}"));
+    }
+
+    let stderr_text = String::from_utf8_lossy(&output.stderr);
+    Ok(parse_silencedetect_stderr(&stderr_text))
+}
+
+#[tauri::command]
+pub async fn detect_silence(
+    path: String,
+    threshold_db: f64,
+    min_duration_sec: f64,
+) -> Result<Vec<SilenceInterval>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        detect_silence_sync(path, threshold_db, min_duration_sec)
+    })
+    .await
+    .map_err(|err| format!("無音検出タスクが失敗しました: {err}"))?
+}

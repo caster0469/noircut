@@ -6,7 +6,8 @@ import {
   type CSSProperties,
   type ReactNode,
 } from 'react';
-import { useMediaStore } from '../store/mediaStore';
+import { invoke } from '@tauri-apps/api/core';
+import { showToast, useMediaStore } from '../store/mediaStore';
 import {
   DEFAULT_FADE_IN_SEC,
   DEFAULT_FADE_OUT_SEC,
@@ -19,8 +20,11 @@ import {
   MIN_PLAYBACK_RATE,
   beginHistoryBatch,
   commitHistoryBatch,
+  computeSilenceCutPreview,
+  cutSilenceIntervals,
   updateClip,
   useTimelineStore,
+  type SilenceInterval,
 } from '../store/timelineStore';
 import type { Clip, MediaAsset, TextStyle, Track, Transform } from '../types/project';
 
@@ -111,6 +115,10 @@ const INSPECTOR_TABS: ReadonlyArray<{ id: InspectorTab; label: string }> = [
 ];
 
 const SPEED_PRESETS = [0.5, 1, 1.5, 2] as const;
+
+const DEFAULT_SILENCE_THRESHOLD_DB = -30;
+const DEFAULT_SILENCE_MIN_DURATION_SEC = 0.5;
+const DEFAULT_SILENCE_MARGIN_SEC = 0.08;
 
 function ChevronIcon({ open }: { open: boolean }) {
   return (
@@ -293,6 +301,7 @@ interface SliderNumberFieldProps {
   unit?: string;
   extraLabel?: string;
   disabled?: boolean;
+  recordHistory?: boolean;
   onChange: (value: number) => void;
 }
 
@@ -309,6 +318,7 @@ function SliderNumberField({
   unit = '',
   extraLabel,
   disabled = false,
+  recordHistory = true,
   onChange,
 }: SliderNumberFieldProps) {
   const fallback =
@@ -331,7 +341,7 @@ function SliderNumberField({
   }, [formattedValue]);
 
   const startBatch = () => {
-    if (disabled || batchingRef.current) return;
+    if (!recordHistory || disabled || batchingRef.current) return;
     batchingRef.current = true;
     beginHistoryBatch();
   };
@@ -674,6 +684,20 @@ export function Inspector() {
   const [activeTab, setActiveTab] = useState<InspectorTab>('video');
   const textBatchRef = useRef(false);
   const textColorBatchRef = useRef(false);
+  const [silenceThresholdDb, setSilenceThresholdDb] = useState(
+    DEFAULT_SILENCE_THRESHOLD_DB,
+  );
+  const [silenceMinDurationSec, setSilenceMinDurationSec] = useState(
+    DEFAULT_SILENCE_MIN_DURATION_SEC,
+  );
+  const [silenceMarginSec, setSilenceMarginSec] = useState(
+    DEFAULT_SILENCE_MARGIN_SEC,
+  );
+  const [detectedSilences, setDetectedSilences] = useState<SilenceInterval[]>([]);
+  const [hasDetectedSilence, setHasDetectedSilence] = useState(false);
+  const [detectingSilence, setDetectingSilence] = useState(false);
+  const [silenceError, setSilenceError] = useState<string | null>(null);
+  const detectReqIdRef = useRef(0);
 
   const assetByPath = useMemo(() => {
     const map = new Map<string, MediaAsset>();
@@ -687,6 +711,7 @@ export function Inspector() {
     () => findSelectedClip(tracks, selectedClipId),
     [tracks, selectedClipId],
   );
+  const selectedSourcePath = selection?.clip.sourcePath;
 
   // Ensure any open inspector batch commits when selection changes or component unmounts.
   useEffect(() => {
@@ -696,6 +721,26 @@ export function Inspector() {
       commitHistoryBatch();
     };
   }, [selectedClipId]);
+
+  // Clear previous silence detection results whenever selected clip or source changes.
+  useEffect(() => {
+    detectReqIdRef.current += 1;
+    setDetectingSilence(false);
+    setDetectedSilences([]);
+    setHasDetectedSilence(false);
+    setSilenceError(null);
+  }, [selectedClipId, selectedSourcePath]);
+
+  const silencePreview = useMemo(() => {
+    if (!selection || !hasDetectedSilence || detectedSilences.length === 0) {
+      return { ranges: [], count: 0, totalCutMs: 0 };
+    }
+    return computeSilenceCutPreview(
+      selection.clip,
+      detectedSilences,
+      silenceMarginSec,
+    );
+  }, [selection, hasDetectedSilence, detectedSilences, silenceMarginSec]);
 
   useEffect(() => {
     if (!selection) return;
@@ -829,6 +874,52 @@ export function Inspector() {
     updateClip(clip.id, {
       textStyle: { ...textStyle, ...patch },
     });
+  };
+
+  const handleDetectSilence = async () => {
+    if (disabled || !clip.sourcePath || detectingSilence) return;
+    const reqId = ++detectReqIdRef.current;
+    setDetectingSilence(true);
+    setSilenceError(null);
+    setHasDetectedSilence(false);
+    setDetectedSilences([]);
+
+    try {
+      const result = await invoke<SilenceInterval[]>('detect_silence', {
+        path: clip.sourcePath,
+        thresholdDb: silenceThresholdDb,
+        minDurationSec: silenceMinDurationSec,
+      });
+      if (detectReqIdRef.current !== reqId) return;
+      setDetectedSilences(Array.isArray(result) ? result : []);
+      setHasDetectedSilence(true);
+    } catch (err) {
+      if (detectReqIdRef.current !== reqId) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      setSilenceError(msg);
+    } finally {
+      if (detectReqIdRef.current === reqId) {
+        setDetectingSilence(false);
+      }
+    }
+  };
+
+  const handleCutSilence = () => {
+    if (disabled || !hasDetectedSilence || silencePreview.count === 0) return;
+    const result = cutSilenceIntervals(
+      clip.id,
+      detectedSilences,
+      silenceMarginSec,
+    );
+    if (!result) return;
+    detectReqIdRef.current += 1;
+    setDetectedSilences([]);
+    setHasDetectedSilence(false);
+    setSilenceError(null);
+    showToast(
+      `無音 ${result.cutCount} 件をカットしました（-${(result.removedMs / 1000).toFixed(2)}秒）`,
+      'info',
+    );
   };
 
   const kindLabel = getClipKindLabel(clip, asset);
@@ -1224,6 +1315,198 @@ export function Inspector() {
                     disabled={disabled || maxFadeSec <= 0}
                     onChange={(sec) => updateClip(clip.id, { fadeOutSec: sec })}
                   />
+                </InspectorSection>
+
+                <InspectorSection
+                  title="無音カット"
+                  disabled={disabled}
+                  resetTitle="無音検出の設定をリセット"
+                  onReset={() => {
+                    detectReqIdRef.current += 1;
+                    setDetectingSilence(false);
+                    setSilenceThresholdDb(DEFAULT_SILENCE_THRESHOLD_DB);
+                    setSilenceMinDurationSec(DEFAULT_SILENCE_MIN_DURATION_SEC);
+                    setSilenceMarginSec(DEFAULT_SILENCE_MARGIN_SEC);
+                    setDetectedSilences([]);
+                    setHasDetectedSilence(false);
+                    setSilenceError(null);
+                  }}
+                >
+                  <SliderNumberField
+                    id="inspector-silence-threshold"
+                    label="しきい値"
+                    value={silenceThresholdDb}
+                    defaultValue={DEFAULT_SILENCE_THRESHOLD_DB}
+                    min={-50}
+                    max={-10}
+                    step={1}
+                    decimals={0}
+                    unit="dB"
+                    disabled={disabled || detectingSilence}
+                    recordHistory={false}
+                    onChange={(db) => {
+                      setSilenceThresholdDb(db);
+                      if (hasDetectedSilence || silenceError) {
+                        setDetectedSilences([]);
+                        setHasDetectedSilence(false);
+                        setSilenceError(null);
+                      }
+                    }}
+                  />
+                  <SliderNumberField
+                    id="inspector-silence-min-duration"
+                    label="最小無音時間"
+                    value={silenceMinDurationSec}
+                    defaultValue={DEFAULT_SILENCE_MIN_DURATION_SEC}
+                    min={0.2}
+                    max={2.0}
+                    step={0.1}
+                    decimals={1}
+                    minDecimals={1}
+                    unit="秒"
+                    disabled={disabled || detectingSilence}
+                    recordHistory={false}
+                    onChange={(sec) => {
+                      setSilenceMinDurationSec(sec);
+                      if (hasDetectedSilence || silenceError) {
+                        setDetectedSilences([]);
+                        setHasDetectedSilence(false);
+                        setSilenceError(null);
+                      }
+                    }}
+                  />
+                  <SliderNumberField
+                    id="inspector-silence-margin"
+                    label="前後の余白マージン"
+                    value={silenceMarginSec}
+                    defaultValue={DEFAULT_SILENCE_MARGIN_SEC}
+                    min={0}
+                    max={0.3}
+                    step={0.01}
+                    decimals={2}
+                    minDecimals={2}
+                    unit="秒"
+                    disabled={disabled || detectingSilence}
+                    recordHistory={false}
+                    onChange={(sec) => setSilenceMarginSec(sec)}
+                  />
+
+                  <button
+                    type="button"
+                    disabled={disabled || !clip.sourcePath || detectingSilence}
+                    onClick={() => {
+                      void handleDetectSilence();
+                    }}
+                    style={{
+                      width: '100%',
+                      height: '28px',
+                      border: 'var(--border-default)',
+                      borderRadius: 'var(--radius-sm)',
+                      backgroundColor: 'var(--color-surface-active)',
+                      color: 'var(--color-text-primary)',
+                      fontSize: 'var(--text-xs)',
+                      fontWeight: 600,
+                      cursor:
+                        disabled || !clip.sourcePath || detectingSilence
+                          ? 'not-allowed'
+                          : 'pointer',
+                      opacity:
+                        disabled || !clip.sourcePath || detectingSilence
+                          ? 0.45
+                          : 1,
+                    }}
+                  >
+                    {detectingSilence ? '検出中…' : '無音を検出'}
+                  </button>
+
+                  {silenceError && (
+                    <div
+                      role="alert"
+                      style={{
+                        padding: '6px 8px',
+                        border: 'var(--border-default)',
+                        borderRadius: 'var(--radius-sm)',
+                        backgroundColor: 'var(--color-bg)',
+                        color: 'var(--color-text-secondary)',
+                        fontSize: '10px',
+                        lineHeight: 1.45,
+                        whiteSpace: 'pre-wrap',
+                        wordBreak: 'break-word',
+                      }}
+                    >
+                      {silenceError}
+                    </div>
+                  )}
+
+                  {hasDetectedSilence && !silenceError && (
+                    <div
+                      style={{
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '8px',
+                        padding: '8px',
+                        border: 'var(--border-default)',
+                        borderRadius: 'var(--radius-sm)',
+                        backgroundColor: 'var(--color-bg)',
+                      }}
+                    >
+                      {silencePreview.count > 0 ? (
+                        <>
+                          <div
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              gap: '6px',
+                              fontFamily: 'var(--font-mono)',
+                              fontSize: '11px',
+                              fontVariantNumeric: 'tabular-nums',
+                              color: 'var(--color-text-primary)',
+                            }}
+                          >
+                            <span>検出: {silencePreview.count} 件</span>
+                            <span style={{ color: 'var(--color-text-secondary)' }}>
+                              短縮: -{(silencePreview.totalCutMs / 1000).toFixed(2)} 秒
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={disabled || detectingSilence}
+                            onClick={handleCutSilence}
+                            style={{
+                              width: '100%',
+                              height: '28px',
+                              border: 'none',
+                              borderRadius: 'var(--radius-sm)',
+                              backgroundColor: 'var(--color-action-bg)',
+                              color: 'var(--color-action-fg)',
+                              fontSize: 'var(--text-xs)',
+                              fontWeight: 600,
+                              cursor:
+                                disabled || detectingSilence
+                                  ? 'not-allowed'
+                                  : 'pointer',
+                              opacity: disabled || detectingSilence ? 0.45 : 1,
+                            }}
+                          >
+                            一括カット（詰める）
+                          </button>
+                        </>
+                      ) : (
+                        <span
+                          style={{
+                            fontSize: '11px',
+                            color: 'var(--color-text-secondary)',
+                            lineHeight: 1.4,
+                          }}
+                        >
+                          {detectedSilences.length > 0
+                            ? 'カット対象の無音区間はありません（余白マージン適用後）'
+                            : '無音区間は見つかりませんでした'}
+                        </span>
+                      )}
+                    </div>
+                  )}
                 </InspectorSection>
               </>
             ) : (
