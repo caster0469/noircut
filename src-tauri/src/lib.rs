@@ -9,6 +9,7 @@ pub fn run() {
             ffmpeg::probe_media,
             ffmpeg::generate_thumbnail,
             ffmpeg::generate_waveform,
+            ffmpeg::detect_silence,
             ffmpeg::export_mp4,
             ffmpeg::pick_save_path,
             project_io::save_project,
