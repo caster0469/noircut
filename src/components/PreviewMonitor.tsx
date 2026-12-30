@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -14,8 +15,12 @@ import {
   DEFAULT_TRANSFORM,
   MAX_PLAYBACK_RATE,
   MIN_PLAYBACK_RATE,
+  beginHistoryBatch,
+  commitHistoryBatch,
   getTimelineState,
+  selectClip,
   setPlayheadMs,
+  updateClip,
   useTimelineStore,
 } from '../store/timelineStore';
 import type {
@@ -244,6 +249,140 @@ function buildVisualTransform(
   };
 }
 
+const SNAP_THRESHOLD_SCREEN_PX = 7;
+const SAFE_MARGIN_RATIO = 0.1;
+
+interface SnapGuides {
+  x: number | null;
+  y: number | null;
+}
+
+interface OverlayBox {
+  centerX: number;
+  centerY: number;
+  width: number;
+  height: number;
+  rotation: number;
+}
+
+interface DragState {
+  clipId: string;
+  pointerId: number;
+  startClientX: number;
+  startClientY: number;
+  startTransform: Transform;
+  frameW: number;
+  frameH: number;
+  baseCenterX: number;
+  baseCenterY: number;
+  halfW: number;
+  halfH: number;
+  otherCenters: Array<{ x: number; y: number }>;
+}
+
+interface SnapCandidate {
+  target: number;
+  anchorOffset: number;
+  priority: number;
+}
+
+function clampValue(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value));
+}
+
+function computeContainedSize(
+  canvasW: number,
+  canvasH: number,
+  naturalW?: number | null,
+  naturalH?: number | null,
+): { w: number; h: number } {
+  if (
+    typeof naturalW === 'number' &&
+    typeof naturalH === 'number' &&
+    Number.isFinite(naturalW) &&
+    Number.isFinite(naturalH) &&
+    naturalW > 0 &&
+    naturalH > 0
+  ) {
+    const mediaAspect = naturalW / naturalH;
+    const canvasAspect = canvasW / canvasH;
+    if (mediaAspect >= canvasAspect) {
+      return { w: canvasW, h: canvasW / mediaAspect };
+    }
+    return { w: canvasH * mediaAspect, h: canvasH };
+  }
+  return { w: canvasW, h: canvasH };
+}
+
+function snapAxis(
+  rawTransform: number,
+  baseCenter: number,
+  halfExtent: number,
+  canvasSize: number,
+  thresholdCanvas: number,
+  otherCenters: number[],
+): { value: number; guide: number | null } {
+  const maxOffset = canvasSize / 2;
+  const rawCenter = baseCenter + rawTransform;
+  const candidates: SnapCandidate[] = [
+    { target: canvasSize * 0.5, anchorOffset: 0, priority: 0 },
+    ...otherCenters.map((c) => ({ target: c, anchorOffset: 0, priority: 1 })),
+    { target: canvasSize * SAFE_MARGIN_RATIO, anchorOffset: -halfExtent, priority: 2 },
+    { target: canvasSize * (1 - SAFE_MARGIN_RATIO), anchorOffset: halfExtent, priority: 2 },
+    { target: 0, anchorOffset: -halfExtent, priority: 3 },
+    { target: canvasSize, anchorOffset: halfExtent, priority: 3 },
+  ];
+
+  let best: SnapCandidate | null = null;
+  let bestDist = thresholdCanvas + 1e-6;
+
+  for (const candidate of candidates) {
+    const anchorPos = rawCenter + candidate.anchorOffset;
+    const dist = Math.abs(anchorPos - candidate.target);
+    if (dist > thresholdCanvas) continue;
+    if (
+      best === null ||
+      dist < bestDist - 1e-3 ||
+      (Math.abs(dist - bestDist) <= 1e-3 && candidate.priority < best.priority)
+    ) {
+      best = candidate;
+      bestDist = dist;
+    }
+  }
+
+  if (best) {
+    const snapped = clampValue(
+      Math.round(best.target - baseCenter - best.anchorOffset),
+      -maxOffset,
+      maxOffset,
+    );
+    const actualAnchor = baseCenter + snapped + best.anchorOffset;
+    if (Math.abs(actualAnchor - best.target) <= 1.5) {
+      return { value: snapped, guide: best.target };
+    }
+  }
+
+  return {
+    value: clampValue(Math.round(rawTransform), -maxOffset, maxOffset),
+    guide: null,
+  };
+}
+
+function getFrameInnerRect(el: HTMLDivElement): {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+} {
+  const rect = el.getBoundingClientRect();
+  return {
+    left: rect.left + el.clientLeft,
+    top: rect.top + el.clientTop,
+    width: el.clientWidth > 0 ? el.clientWidth : rect.width,
+    height: el.clientHeight > 0 ? el.clientHeight : rect.height,
+  };
+}
+
 function PauseIcon({ size = 12 }: { size?: number }) {
   return (
     <svg
@@ -325,17 +464,28 @@ export function PreviewMonitor({
   height = 1080,
   fps = 30,
 }: PreviewMonitorProps) {
-  const { tracks, playheadMs } = useTimelineStore();
+  const { tracks, playheadMs, selectedClipId } = useTimelineStore();
   const { assets } = useMediaStore();
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [muted, setMuted] = useState(false);
   const [mediaError, setMediaError] = useState<MediaLoadError | null>(null);
+  const [mediaNaturalSize, setMediaNaturalSize] = useState<{
+    sourcePath: string;
+    width: number;
+    height: number;
+  } | null>(null);
+  const [draggingClipId, setDraggingClipId] = useState<string | null>(null);
+  const [snapGuides, setSnapGuides] = useState<SnapGuides>({ x: null, y: null });
+  const [selectedTextBox, setSelectedTextBox] = useState<OverlayBox | null>(null);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const frameRef = useRef<HTMLDivElement | null>(null);
   const seekBarRef = useRef<HTMLDivElement | null>(null);
   const draggingSeekRef = useRef(false);
+  const dragRef = useRef<DragState | null>(null);
+  const prevBodyCursorRef = useRef<string | null>(null);
+  const textElRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const lastTickRef = useRef<number | null>(null);
   const totalDurationRef = useRef(0);
   const [frameSize, setFrameSize] = useState<{ w: number; h: number }>({
@@ -343,13 +493,16 @@ export function PreviewMonitor({
     h: 360,
   });
 
+  const canvasW = Number.isFinite(width) && width > 0 ? width : 1920;
+  const canvasH = Number.isFinite(height) && height > 0 ? height : 1080;
+
   useEffect(() => {
     const el = frameRef.current;
     if (!el) return;
     const update = () => {
-      const rect = el.getBoundingClientRect();
-      if (rect.width > 0 && rect.height > 0) {
-        setFrameSize({ w: rect.width, h: rect.height });
+      const inner = getFrameInnerRect(el);
+      if (inner.width > 0 && inner.height > 0) {
+        setFrameSize({ w: inner.width, h: inner.height });
       }
     };
     update();
@@ -367,6 +520,14 @@ export function PreviewMonitor({
     return map;
   }, [assets]);
 
+  const trackById = useMemo(() => {
+    const map = new Map<string, Track>();
+    for (const track of tracks) {
+      map.set(track.id, track);
+    }
+    return map;
+  }, [tracks]);
+
   const totalDurationMs = useMemo(() => computeTotalDurationMs(tracks), [tracks]);
   totalDurationRef.current = totalDurationMs;
 
@@ -379,6 +540,25 @@ export function PreviewMonitor({
     () => findActiveTextClips(tracks, playheadMs),
     [tracks, playheadMs],
   );
+
+  const activeVisualContainedSize = useMemo(() => {
+    if (!activeVisual) return { w: canvasW, h: canvasH };
+    if (
+      mediaNaturalSize &&
+      mediaNaturalSize.sourcePath === activeVisual.sourcePath &&
+      mediaNaturalSize.width > 0 &&
+      mediaNaturalSize.height > 0
+    ) {
+      return computeContainedSize(
+        canvasW,
+        canvasH,
+        mediaNaturalSize.width,
+        mediaNaturalSize.height,
+      );
+    }
+    const asset = assetByPath.get(normalizePathKey(activeVisual.sourcePath));
+    return computeContainedSize(canvasW, canvasH, asset?.width, asset?.height);
+  }, [activeVisual, mediaNaturalSize, assetByPath, canvasW, canvasH]);
 
   const activePlaybackRate = useMemo(
     () => clampPlaybackRate(activeVisual?.clip.playbackRate),
@@ -498,6 +678,20 @@ export function PreviewMonitor({
   const handleVideoLoadedMetadata = useCallback(() => {
     const video = videoRef.current;
     if (!video) return;
+    if (activeVisual && video.videoWidth > 0 && video.videoHeight > 0) {
+      setMediaNaturalSize((prev) =>
+        prev &&
+        prev.sourcePath === activeVisual.sourcePath &&
+        prev.width === video.videoWidth &&
+        prev.height === video.videoHeight
+          ? prev
+          : {
+              sourcePath: activeVisual.sourcePath,
+              width: video.videoWidth,
+              height: video.videoHeight,
+            },
+      );
+    }
     if (Math.abs(video.playbackRate - activePlaybackRate) > 0.001) {
       video.playbackRate = activePlaybackRate;
     }
@@ -513,7 +707,7 @@ export function PreviewMonitor({
         // Ignore playback rejection.
       });
     }
-  }, [activePlaybackRate, isPlaying, targetSourceSec]);
+  }, [activePlaybackRate, activeVisual, isPlaying, targetSourceSec]);
 
   const togglePlay = useCallback(() => {
     if (totalDurationRef.current <= 0) return;
@@ -661,9 +855,315 @@ export function PreviewMonitor({
     mediaError.src === activeVisual.src;
 
   const activeVisualTransform = activeVisual
-    ? buildVisualTransform(activeVisual.clip.transform, width, height)
+    ? buildVisualTransform(activeVisual.clip.transform, canvasW, canvasH)
     : null;
-  const frameScale = height > 0 ? frameSize.h / height : 1 / 3;
+  const frameScale = canvasH > 0 ? frameSize.h / canvasH : 1 / 3;
+
+  const selectedVisibleTextClip = useMemo(
+    () =>
+      selectedClipId
+        ? activeTextClips.find(
+            (c) => c.id === selectedClipId && Boolean(c.textContent),
+          ) ?? null
+        : null,
+    [activeTextClips, selectedClipId],
+  );
+
+  const selectedVisibleVisual =
+    activeVisual && !hasLoadError && activeVisual.clip.id === selectedClipId
+      ? activeVisual
+      : null;
+
+  const finishDrag = useCallback(() => {
+    const activeDrag = dragRef.current;
+    if (!activeDrag) return;
+    dragRef.current = null;
+    if (prevBodyCursorRef.current !== null) {
+      document.body.style.cursor = prevBodyCursorRef.current;
+      prevBodyCursorRef.current = null;
+    }
+    setDraggingClipId(null);
+    setSnapGuides({ x: null, y: null });
+    commitHistoryBatch();
+  }, []);
+
+  // End active drag gracefully if the dragged clip disappears from view.
+  useEffect(() => {
+    if (!draggingClipId) return;
+    const visualMatches =
+      activeVisual !== null && !hasLoadError && activeVisual.clip.id === draggingClipId;
+    const textMatches = activeTextClips.some(
+      (c) => c.id === draggingClipId && Boolean(c.textContent),
+    );
+    if (!visualMatches && !textMatches) {
+      finishDrag();
+    }
+  }, [activeVisual, activeTextClips, draggingClipId, finishDrag, hasLoadError]);
+
+  // Attach window-level pointer listeners while dragging so fast moves keep tracking.
+  useEffect(() => {
+    if (!draggingClipId) return;
+
+    const handlePointerMove = (e: PointerEvent) => {
+      const drag = dragRef.current;
+      if (!drag || e.pointerId !== drag.pointerId) return;
+      if (drag.frameW <= 0 || drag.frameH <= 0) return;
+
+      const scaleX = drag.frameW / canvasW;
+      const scaleY = drag.frameH / canvasH;
+      const dxCanvas = (e.clientX - drag.startClientX) / scaleX;
+      const dyCanvas = (e.clientY - drag.startClientY) / scaleY;
+      const rawX = drag.startTransform.x + dxCanvas;
+      const rawY = drag.startTransform.y + dyCanvas;
+
+      const thresholdX = SNAP_THRESHOLD_SCREEN_PX / scaleX;
+      const thresholdY = SNAP_THRESHOLD_SCREEN_PX / scaleY;
+
+      const snapX = snapAxis(
+        rawX,
+        drag.baseCenterX,
+        drag.halfW,
+        canvasW,
+        thresholdX,
+        drag.otherCenters.map((p) => p.x),
+      );
+      const snapY = snapAxis(
+        rawY,
+        drag.baseCenterY,
+        drag.halfH,
+        canvasH,
+        thresholdY,
+        drag.otherCenters.map((p) => p.y),
+      );
+
+      setSnapGuides((prev) =>
+        prev.x === snapX.guide && prev.y === snapY.guide
+          ? prev
+          : { x: snapX.guide, y: snapY.guide },
+      );
+
+      updateClip(drag.clipId, {
+        transform: {
+          ...drag.startTransform,
+          x: snapX.value,
+          y: snapY.value,
+        },
+      });
+    };
+
+    const handlePointerEnd = (e: PointerEvent) => {
+      const drag = dragRef.current;
+      if (!drag || e.pointerId !== drag.pointerId) return;
+      finishDrag();
+    };
+
+    window.addEventListener('pointermove', handlePointerMove);
+    window.addEventListener('pointerup', handlePointerEnd);
+    window.addEventListener('pointercancel', handlePointerEnd);
+    return () => {
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerup', handlePointerEnd);
+      window.removeEventListener('pointercancel', handlePointerEnd);
+    };
+  }, [canvasH, canvasW, draggingClipId, finishDrag]);
+
+  // Safety cleanup on unmount so history batch and body cursor are never leaked.
+  useEffect(() => {
+    return () => {
+      if (dragRef.current) {
+        dragRef.current = null;
+        commitHistoryBatch();
+      }
+      if (prevBodyCursorRef.current !== null) {
+        document.body.style.cursor = prevBodyCursorRef.current;
+        prevBodyCursorRef.current = null;
+      }
+    };
+  }, []);
+
+  // Measure selected text clip bounding box for a crisp 1px white selection frame.
+  useLayoutEffect(() => {
+    if (!selectedVisibleTextClip) {
+      setSelectedTextBox((prev) => (prev === null ? prev : null));
+      return;
+    }
+    const frameEl = frameRef.current;
+    const textEl = textElRefs.current.get(selectedVisibleTextClip.id);
+    if (!frameEl || !textEl) {
+      setSelectedTextBox((prev) => (prev === null ? prev : null));
+      return;
+    }
+    const inner = getFrameInnerRect(frameEl);
+    const rect = textEl.getBoundingClientRect();
+    if (inner.width <= 0 || inner.height <= 0 || rect.width <= 0 || rect.height <= 0) {
+      setSelectedTextBox((prev) => (prev === null ? prev : null));
+      return;
+    }
+    const t: Transform = {
+      ...DEFAULT_TRANSFORM,
+      ...(selectedVisibleTextClip.transform ?? {}),
+    };
+    const nextBox: OverlayBox = {
+      centerX: rect.left + rect.width / 2 - inner.left,
+      centerY: rect.top + rect.height / 2 - inner.top,
+      width: (textEl.offsetWidth || rect.width) * Math.abs(t.scaleX),
+      height: (textEl.offsetHeight || rect.height) * Math.abs(t.scaleY),
+      rotation: Number.isFinite(t.rotation) ? t.rotation : 0,
+    };
+    setSelectedTextBox((prev) => {
+      if (
+        prev &&
+        Math.abs(prev.centerX - nextBox.centerX) < 0.25 &&
+        Math.abs(prev.centerY - nextBox.centerY) < 0.25 &&
+        Math.abs(prev.width - nextBox.width) < 0.25 &&
+        Math.abs(prev.height - nextBox.height) < 0.25 &&
+        Math.abs(prev.rotation - nextBox.rotation) < 0.1
+      ) {
+        return prev;
+      }
+      return nextBox;
+    });
+  }, [
+    selectedVisibleTextClip,
+    selectedVisibleTextClip?.textContent,
+    selectedVisibleTextClip?.textStyle,
+    selectedVisibleTextClip?.transform,
+    frameSize.w,
+    frameSize.h,
+    canvasW,
+    canvasH,
+  ]);
+
+  const handleClipPointerDown = useCallback(
+    (
+      e: ReactPointerEvent<HTMLElement>,
+      clip: Clip,
+      locked: boolean,
+      kind: 'visual' | 'text',
+    ) => {
+      if (e.button !== 0) return;
+      e.stopPropagation();
+      e.preventDefault();
+
+      selectClip(clip.id);
+      if (locked) return;
+
+      const frameEl = frameRef.current;
+      if (!frameEl) return;
+      const inner = getFrameInnerRect(frameEl);
+      if (inner.width <= 0 || inner.height <= 0) return;
+
+      const scaleX = inner.width / canvasW;
+      const scaleY = inner.height / canvasH;
+      const startTransform: Transform = {
+        ...DEFAULT_TRANSFORM,
+        ...(clip.transform ?? {}),
+      };
+
+      let baseCenterX = canvasW / 2;
+      let baseCenterY = canvasH / 2;
+      let halfW = canvasW / 2;
+      let halfH = canvasH / 2;
+
+      if (kind === 'visual') {
+        const rawHalfW = (activeVisualContainedSize.w * Math.abs(startTransform.scaleX)) / 2;
+        const rawHalfH = (activeVisualContainedSize.h * Math.abs(startTransform.scaleY)) / 2;
+        const rad = (startTransform.rotation * Math.PI) / 180;
+        const cos = Math.abs(Math.cos(rad));
+        const sin = Math.abs(Math.sin(rad));
+        halfW = rawHalfW * cos + rawHalfH * sin;
+        halfH = rawHalfW * sin + rawHalfH * cos;
+      } else {
+        const textEl = textElRefs.current.get(clip.id);
+        if (!textEl) return;
+        const rect = textEl.getBoundingClientRect();
+        const centerCanvasX = (rect.left + rect.width / 2 - inner.left) / scaleX;
+        const centerCanvasY = (rect.top + rect.height / 2 - inner.top) / scaleY;
+        baseCenterX = centerCanvasX - startTransform.x;
+        baseCenterY = centerCanvasY - startTransform.y;
+        halfW = rect.width / 2 / scaleX;
+        halfH = rect.height / 2 / scaleY;
+      }
+
+      const otherCenters: Array<{ x: number; y: number }> = [];
+      if (activeVisual && !hasLoadError && activeVisual.clip.id !== clip.id) {
+        const vt: Transform = {
+          ...DEFAULT_TRANSFORM,
+          ...(activeVisual.clip.transform ?? {}),
+        };
+        otherCenters.push({
+          x: canvasW / 2 + vt.x,
+          y: canvasH / 2 + vt.y,
+        });
+      }
+      for (const tc of activeTextClips) {
+        if (tc.id === clip.id || !tc.textContent) continue;
+        const otherEl = textElRefs.current.get(tc.id);
+        if (!otherEl) continue;
+        const otherRect = otherEl.getBoundingClientRect();
+        if (otherRect.width <= 0 || otherRect.height <= 0) continue;
+        otherCenters.push({
+          x: (otherRect.left + otherRect.width / 2 - inner.left) / scaleX,
+          y: (otherRect.top + otherRect.height / 2 - inner.top) / scaleY,
+        });
+      }
+
+      if (dragRef.current) {
+        finishDrag();
+      }
+      beginHistoryBatch();
+      dragRef.current = {
+        clipId: clip.id,
+        pointerId: e.pointerId,
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+        startTransform,
+        frameW: inner.width,
+        frameH: inner.height,
+        baseCenterX,
+        baseCenterY,
+        halfW,
+        halfH,
+        otherCenters,
+      };
+      if (prevBodyCursorRef.current === null) {
+        prevBodyCursorRef.current = document.body.style.cursor;
+      }
+      document.body.style.cursor = 'grabbing';
+      setDraggingClipId(clip.id);
+      setSnapGuides({ x: null, y: null });
+    },
+    [
+      activeTextClips,
+      activeVisual,
+      activeVisualContainedSize,
+      canvasH,
+      canvasW,
+      finishDrag,
+      hasLoadError,
+    ],
+  );
+
+  const selectedVisualBox = useMemo<OverlayBox | null>(() => {
+    if (!selectedVisibleVisual || frameSize.w <= 0 || frameSize.h <= 0) return null;
+    const t: Transform = {
+      ...DEFAULT_TRANSFORM,
+      ...(selectedVisibleVisual.clip.transform ?? {}),
+    };
+    const scaleX = frameSize.w / canvasW;
+    const scaleY = frameSize.h / canvasH;
+    return {
+      centerX: (canvasW / 2 + t.x) * scaleX,
+      centerY: (canvasH / 2 + t.y) * scaleY,
+      width: activeVisualContainedSize.w * Math.abs(t.scaleX) * scaleX,
+      height: activeVisualContainedSize.h * Math.abs(t.scaleY) * scaleY,
+      rotation: Number.isFinite(t.rotation) ? t.rotation : 0,
+    };
+  }, [activeVisualContainedSize, canvasH, canvasW, frameSize.h, frameSize.w, selectedVisibleVisual]);
+
+  const activeSelectionBox = selectedVisibleTextClip ? selectedTextBox : selectedVisualBox;
+  const visualContentWidthPct = (activeVisualContainedSize.w / canvasW) * 100;
+  const visualContentHeightPct = (activeVisualContainedSize.h / canvasH) * 100;
 
   return (
     <section className="panel preview-panel" aria-label="Preview Monitor">
@@ -677,58 +1177,105 @@ export function PreviewMonitor({
           ref={frameRef}
           className="preview-frame"
           id="preview-monitor-frame"
-          style={{ overflow: 'hidden' }}
+          onPointerDown={(e) => {
+            if (e.button === 0 && e.target === e.currentTarget) {
+              selectClip(null);
+            }
+          }}
+          style={{
+            overflow: 'hidden',
+            cursor: draggingClipId ? 'grabbing' : undefined,
+          }}
         >
           {activeVisual && !hasLoadError ? (
-            activeVisual.mediaKind === 'image' ? (
-              <img
-                key={activeVisual.sourcePath}
-                src={activeVisual.src}
-                alt={activeVisual.clip.name}
-                draggable={false}
-                onError={() => handleImageError(activeVisual)}
-                style={{
-                  width: '100%',
-                  height: '100%',
-                  objectFit: 'contain',
-                  display: 'block',
-                  filter: 'none',
-                  userSelect: 'none',
-                  transformOrigin: activeVisualTransform?.transform ? 'center center' : undefined,
-                  transform: activeVisualTransform?.transform,
-                  opacity: activeVisualTransform?.opacity,
-                }}
-              />
-            ) : (
+            <div
+              style={{
+                width: '100%',
+                height: '100%',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                pointerEvents: 'none',
+                transformOrigin: activeVisualTransform?.transform ? 'center center' : undefined,
+                transform: activeVisualTransform?.transform,
+                opacity: activeVisualTransform?.opacity,
+              }}
+            >
               <div
+                onPointerDown={(e) =>
+                  handleClipPointerDown(e, activeVisual.clip, activeVisual.track.locked, 'visual')
+                }
                 style={{
-                  width: '100%',
-                  height: '100%',
-                  transformOrigin: activeVisualTransform?.transform ? 'center center' : undefined,
-                  transform: activeVisualTransform?.transform,
-                  opacity: activeVisualTransform?.opacity,
+                  width: `${visualContentWidthPct}%`,
+                  height: `${visualContentHeightPct}%`,
+                  pointerEvents: 'auto',
+                  userSelect: 'none',
+                  cursor:
+                    draggingClipId === activeVisual.clip.id
+                      ? 'grabbing'
+                      : activeVisual.track.locked
+                        ? 'default'
+                        : 'grab',
                 }}
               >
-                <video
-                  key={activeVisual.sourcePath}
-                  ref={videoRef}
-                  src={activeVisual.src}
-                  playsInline
-                  preload="auto"
-                  muted={muted || activeVisual.track.muted || Boolean(activeVisual.clip.muted)}
-                  onLoadedMetadata={handleVideoLoadedMetadata}
-                  onError={(e) => handleVideoError(activeVisual, e.currentTarget.error)}
-                  style={{
-                    width: '100%',
-                    height: '100%',
-                    objectFit: 'contain',
-                    display: 'block',
-                    filter: 'none',
-                    backgroundColor: '#000000',
-                  }}
-                />
+                {activeVisual.mediaKind === 'image' ? (
+                  <img
+                    key={activeVisual.sourcePath}
+                    src={activeVisual.src}
+                    alt={activeVisual.clip.name}
+                    draggable={false}
+                    onLoad={(e) => {
+                      const img = e.currentTarget;
+                      if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                        setMediaNaturalSize((prev) =>
+                          prev &&
+                          prev.sourcePath === activeVisual.sourcePath &&
+                          prev.width === img.naturalWidth &&
+                          prev.height === img.naturalHeight
+                            ? prev
+                            : {
+                                sourcePath: activeVisual.sourcePath,
+                                width: img.naturalWidth,
+                                height: img.naturalHeight,
+                              },
+                        );
+                      }
+                    }}
+                    onError={() => handleImageError(activeVisual)}
+                    style={{
+                      width: '100%',
+                      height: '100%',
+                      objectFit: 'contain',
+                      display: 'block',
+                      filter: 'none',
+                      userSelect: 'none',
+                      pointerEvents: 'none',
+                    }}
+                  />
+                ) : (
+                  <video
+                    key={activeVisual.sourcePath}
+                    ref={videoRef}
+                    src={activeVisual.src}
+                    playsInline
+                    preload="auto"
+                    draggable={false}
+                    muted={muted || activeVisual.track.muted || Boolean(activeVisual.clip.muted)}
+                    onLoadedMetadata={handleVideoLoadedMetadata}
+                    onError={(e) => handleVideoError(activeVisual, e.currentTarget.error)}
+                    style={{
+                      width: '100%',
+                      height: '100%',
+                      objectFit: 'contain',
+                      display: 'block',
+                      filter: 'none',
+                      backgroundColor: '#000000',
+                      pointerEvents: 'none',
+                    }}
+                  />
+                )}
               </div>
-            )
+            </div>
           ) : hasLoadError && activeVisual && mediaError ? (
             <div className="preview-empty">
               <span className="empty-heading">Preview Unavailable</span>
@@ -785,8 +1332,10 @@ export function PreviewMonitor({
               : 0;
             const shadowBlur = Math.max(2, 6 * frameScale);
             const shadowOffsetY = Math.max(1, 2 * frameScale);
-            const txPct = (t.x / (width > 0 ? width : 1920)) * 100;
-            const tyPct = (t.y / (height > 0 ? height : 1080)) * 100;
+            const txPct = (t.x / canvasW) * 100;
+            const tyPct = (t.y / canvasH) * 100;
+            const trackLocked = Boolean(trackById.get(textClip.trackId)?.locked);
+            const isDraggingThis = draggingClipId === textClip.id;
 
             return (
               <div
@@ -804,6 +1353,16 @@ export function PreviewMonitor({
                 }}
               >
                 <div
+                  ref={(node) => {
+                    if (node) {
+                      textElRefs.current.set(textClip.id, node);
+                    } else {
+                      textElRefs.current.delete(textClip.id);
+                    }
+                  }}
+                  onPointerDown={(e) =>
+                    handleClipPointerDown(e, textClip, trackLocked, 'text')
+                  }
                   style={{
                     maxWidth: '90%',
                     padding: style.backgroundEnabled ? '0.18em 0.45em' : '0',
@@ -827,6 +1386,12 @@ export function PreviewMonitor({
                       ? `0 ${shadowOffsetY}px ${shadowBlur}px rgba(0, 0, 0, 0.85)`
                       : 'none',
                     opacity: clampUnit(t.opacity),
+                    pointerEvents: 'auto',
+                    cursor: isDraggingThis
+                      ? 'grabbing'
+                      : trackLocked
+                        ? 'default'
+                        : 'grab',
                     transformOrigin: 'center center',
                     transform: `translate(${txPct * (frameSize.w > 0 ? frameSize.w / 100 : 1)}px, ${tyPct * (frameSize.h > 0 ? frameSize.h / 100 : 1)}px) rotate(${t.rotation}deg) scale(${t.scaleX}, ${t.scaleY})`,
                   }}
@@ -836,6 +1401,70 @@ export function PreviewMonitor({
               </div>
             );
           })}
+
+          {activeSelectionBox && (
+            <div
+              aria-hidden="true"
+              style={{
+                position: 'absolute',
+                left: `${activeSelectionBox.centerX}px`,
+                top: `${activeSelectionBox.centerY}px`,
+                width: `${activeSelectionBox.width}px`,
+                height: `${activeSelectionBox.height}px`,
+                transform: `translate(-50%, -50%) rotate(${activeSelectionBox.rotation}deg)`,
+                border: '1px solid rgba(245, 245, 245, 0.72)',
+                boxSizing: 'border-box',
+                pointerEvents: 'none',
+                zIndex: 15,
+              }}
+            />
+          )}
+
+          {draggingClipId && snapGuides.x !== null && (
+            <div
+              aria-hidden="true"
+              style={{
+                position: 'absolute',
+                top: 0,
+                bottom: 0,
+                ...(snapGuides.x <= 0
+                  ? { left: 0 }
+                  : snapGuides.x >= canvasW
+                    ? { right: 0 }
+                    : {
+                        left: `${(snapGuides.x / canvasW) * 100}%`,
+                        transform: 'translateX(-0.5px)',
+                      }),
+                width: '1px',
+                backgroundColor: 'rgba(245, 245, 245, 0.75)',
+                pointerEvents: 'none',
+                zIndex: 20,
+              }}
+            />
+          )}
+
+          {draggingClipId && snapGuides.y !== null && (
+            <div
+              aria-hidden="true"
+              style={{
+                position: 'absolute',
+                left: 0,
+                right: 0,
+                ...(snapGuides.y <= 0
+                  ? { top: 0 }
+                  : snapGuides.y >= canvasH
+                    ? { bottom: 0 }
+                    : {
+                        top: `${(snapGuides.y / canvasH) * 100}%`,
+                        transform: 'translateY(-0.5px)',
+                      }),
+                height: '1px',
+                backgroundColor: 'rgba(245, 245, 245, 0.75)',
+                pointerEvents: 'none',
+                zIndex: 20,
+              }}
+            />
+          )}
         </div>
       </div>
 
