@@ -102,6 +102,26 @@ interface FfmpegStatus {
   ffprobe: BinaryStatus;
 }
 
+interface ExportTransformPayload {
+  x: number;
+  y: number;
+  scaleX: number;
+  scaleY: number;
+  rotation: number;
+  opacity: number;
+}
+
+interface ExportTextStylePayload {
+  fontSize: number;
+  color: string;
+  outlineEnabled: boolean;
+  outlineColor: string;
+  outlineWidth: number;
+  shadowEnabled: boolean;
+  backgroundEnabled: boolean;
+  backgroundColor: string;
+}
+
 interface ExportClipPayload {
   path: string;
   startMs: number;
@@ -110,7 +130,21 @@ interface ExportClipPayload {
   kind: MediaKind;
   hasAudio: boolean;
   volume: number;
+  volumeDb?: number;
+  playbackRate: number;
+  fadeInSec: number;
+  fadeOutSec: number;
+  transform?: ExportTransformPayload;
   trackOrder: number;
+}
+
+interface ExportTextClipPayload {
+  text: string;
+  startMs: number;
+  durationMs: number;
+  trackOrder: number;
+  transform?: ExportTransformPayload;
+  style?: ExportTextStylePayload;
 }
 
 interface ExportResult {
@@ -212,6 +246,21 @@ function extractErrorText(err: unknown): string {
   return '不明なエラーが発生しました';
 }
 
+function gainToVolumeDb(gain: number): number {
+  if (!Number.isFinite(gain) || gain <= 0.001) return -60;
+  return Math.min(12, Math.max(-60, Math.round(20 * Math.log10(gain) * 100) / 100));
+}
+
+function clampExportPlaybackRate(rate?: number): number {
+  if (typeof rate !== 'number' || !Number.isFinite(rate) || rate <= 0) return 1;
+  return Math.min(4, Math.max(0.25, rate));
+}
+
+function normalizeFadeSec(sec?: number): number {
+  if (typeof sec !== 'number' || !Number.isFinite(sec) || sec <= 0) return 0;
+  return sec;
+}
+
 export function TopBar({ projectName }: TopBarProps) {
   const { assets } = useMediaStore();
   const { tracks, canUndo, canRedo } = useTimelineStore();
@@ -305,13 +354,40 @@ export function TopBar({ projectName }: TopBarProps) {
 
     const videoClips: ExportClipPayload[] = [];
     const audioClips: ExportClipPayload[] = [];
+    const textClips: ExportTextClipPayload[] = [];
     let durationMs = 0;
 
     for (const track of tracks) {
       for (const clip of track.clips) {
-        if (!clip.sourcePath || clip.durationMs <= 0) continue;
-        const asset = assetByPath.get(normalizePathKey(clip.sourcePath));
+        if (clip.durationMs <= 0) continue;
         const endMs = clip.startMs + clip.durationMs;
+
+        if (track.kind === 'text') {
+          if (track.hidden) continue;
+          const text = clip.textContent ?? '';
+          if (!text.trim()) continue;
+          textClips.push({
+            text,
+            startMs: Math.round(clip.startMs),
+            durationMs: Math.round(clip.durationMs),
+            trackOrder: track.order,
+            transform: clip.transform ? { ...clip.transform } : undefined,
+            style: clip.textStyle ? { ...clip.textStyle } : undefined,
+          });
+          if (endMs > durationMs) durationMs = endMs;
+          continue;
+        }
+
+        if (!clip.sourcePath) continue;
+        const asset = assetByPath.get(normalizePathKey(clip.sourcePath));
+        const playbackRate = clampExportPlaybackRate(clip.playbackRate);
+        const rawVolume =
+          typeof clip.volume === 'number' && Number.isFinite(clip.volume) && clip.volume >= 0
+            ? clip.volume
+            : 1;
+        const volumeDb = gainToVolumeDb(rawVolume);
+        const fadeInSec = normalizeFadeSec(clip.fadeInSec);
+        const fadeOutSec = normalizeFadeSec(clip.fadeOutSec);
 
         if (track.kind === 'video') {
           const mediaKind = inferKindFromPath(clip.sourcePath, asset);
@@ -324,6 +400,10 @@ export function TopBar({ projectName }: TopBarProps) {
               kind: mediaKind === 'image' ? 'image' : 'video',
               hasAudio: false,
               volume: 1,
+              playbackRate: mediaKind === 'image' ? 1 : playbackRate,
+              fadeInSec: 0,
+              fadeOutSec: 0,
+              transform: clip.transform ? { ...clip.transform } : undefined,
               trackOrder: track.order,
             });
             if (endMs > durationMs) durationMs = endMs;
@@ -341,7 +421,11 @@ export function TopBar({ projectName }: TopBarProps) {
               sourceInMs: Math.max(0, Math.round(clip.sourceInMs ?? 0)),
               kind: 'video',
               hasAudio: true,
-              volume: clip.volume ?? 1,
+              volume: rawVolume,
+              volumeDb,
+              playbackRate,
+              fadeInSec,
+              fadeOutSec,
               trackOrder: track.order,
             });
             if (endMs > durationMs) durationMs = endMs;
@@ -355,7 +439,11 @@ export function TopBar({ projectName }: TopBarProps) {
             sourceInMs: Math.max(0, Math.round(clip.sourceInMs ?? 0)),
             kind: 'audio',
             hasAudio: true,
-            volume: clip.volume ?? 1,
+            volume: rawVolume,
+            volumeDb,
+            playbackRate,
+            fadeInSec,
+            fadeOutSec,
             trackOrder: track.order,
           });
           if (endMs > durationMs) durationMs = endMs;
@@ -363,7 +451,7 @@ export function TopBar({ projectName }: TopBarProps) {
       }
     }
 
-    return { videoClips, audioClips, durationMs };
+    return { videoClips, audioClips, textClips, durationMs };
   }, [assets, tracks]);
 
   const ffmpegReady = ffmpegStatus !== null && ffmpegStatus.ffmpeg.available;
@@ -398,7 +486,9 @@ export function TopBar({ projectName }: TopBarProps) {
     RESOLUTION_PRESETS.find((r) => r.id === resolutionId) ?? RESOLUTION_PRESETS[0];
 
   const hasExportableClips =
-    exportPlan.videoClips.length > 0 || exportPlan.audioClips.length > 0;
+    exportPlan.videoClips.length > 0 ||
+    exportPlan.audioClips.length > 0 ||
+    exportPlan.textClips.length > 0;
 
   const canStartExport =
     exportPhase !== 'exporting' &&
@@ -464,9 +554,12 @@ export function TopBar({ projectName }: TopBarProps) {
           outputPath: outputPath.trim(),
           width: selectedResolution.width,
           height: selectedResolution.height,
+          refWidth: project.width > 0 ? project.width : 1920,
+          refHeight: project.height > 0 ? project.height : 1080,
           fps,
           videoClips: exportPlan.videoClips,
           audioClips: exportPlan.audioClips,
+          textClips: exportPlan.textClips,
         },
       });
       setOutputPath(result.outputPath);
@@ -959,7 +1052,8 @@ export function TopBar({ projectName }: TopBarProps) {
               >
                 <span>尺 {formatDurationShort(exportPlan.durationMs)}</span>
                 <span>
-                  V {exportPlan.videoClips.length} / A {exportPlan.audioClips.length}
+                  V {exportPlan.videoClips.length} / T {exportPlan.textClips.length} / A{' '}
+                  {exportPlan.audioClips.length}
                 </span>
                 <span>H.264 · AAC</span>
               </div>
