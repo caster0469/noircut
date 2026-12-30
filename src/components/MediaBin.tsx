@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { convertFileSrc } from '@tauri-apps/api/core';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { FilmIcon, PlusIcon, UploadIcon } from './Icons';
@@ -10,11 +10,12 @@ import {
   showToast,
   useMediaStore,
 } from '../store/mediaStore';
-import { addMediaAssetToTimeline } from '../store/timelineStore';
+import { addMediaAssetToTimeline, addTextClip, addTrack } from '../store/timelineStore';
 import type { MediaAsset, MediaKind } from '../types/project';
 
 type ViewMode = 'grid' | 'list';
 type SortMode = 'added' | 'name-asc' | 'name-desc' | 'duration-desc' | 'kind';
+type RailTab = 'media' | 'text' | 'audio' | 'caption' | 'scene3d';
 
 const KIND_SORT_ORDER: Record<MediaKind, number> = {
   video: 0,
@@ -245,6 +246,118 @@ function MiniWaveform({ peaks, color }: { peaks: number[]; color: string }) {
   );
 }
 
+function SearchIcon({ size = 12 }: { size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.4}
+      strokeLinecap="square"
+      strokeLinejoin="miter"
+      aria-hidden="true"
+    >
+      <circle cx="7" cy="7" r="4.2" />
+      <path d="M10.2 10.2L13.5 13.5" />
+    </svg>
+  );
+}
+
+function TextRailIcon({ size = 15 }: { size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.4}
+      strokeLinecap="square"
+      strokeLinejoin="miter"
+      aria-hidden="true"
+    >
+      <path d="M3 3.5H13" />
+      <path d="M8 3.5V12.5" />
+      <path d="M5.5 12.5H10.5" />
+    </svg>
+  );
+}
+
+function AudioRailIcon({ size = 15 }: { size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.4}
+      strokeLinecap="square"
+      strokeLinejoin="miter"
+      aria-hidden="true"
+    >
+      <path d="M2.5 8H4L5.5 4L7.5 12L9.5 3.5L11.5 10.5L12.5 8H13.5" />
+    </svg>
+  );
+}
+
+function CaptionRailIcon({ size = 15 }: { size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.4}
+      strokeLinecap="square"
+      strokeLinejoin="miter"
+      aria-hidden="true"
+    >
+      <rect x="2" y="3.5" width="12" height="9" />
+      <path d="M4.5 9H8" />
+      <path d="M9.5 9H11.5" />
+      <path d="M4.5 11H6.5" />
+      <path d="M8 11H11.5" />
+    </svg>
+  );
+}
+
+function Scene3DRailIcon({ size = 15 }: { size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.4}
+      strokeLinecap="square"
+      strokeLinejoin="miter"
+      aria-hidden="true"
+    >
+      <path d="M8 2L13.5 5V11L8 14L2.5 11V5L8 2Z" />
+      <path d="M8 8V14" />
+      <path d="M8 8L13.5 5" />
+      <path d="M8 8L2.5 5" />
+    </svg>
+  );
+}
+
+const RAIL_ITEMS: ReadonlyArray<{
+  id: RailTab;
+  label: string;
+  renderIcon: () => ReactNode;
+}> = [
+  { id: 'media', label: '素材', renderIcon: () => <FilmIcon size={15} /> },
+  { id: 'text', label: 'テキスト', renderIcon: () => <TextRailIcon size={15} /> },
+  { id: 'audio', label: '音声', renderIcon: () => <AudioRailIcon size={15} /> },
+  { id: 'caption', label: '字幕', renderIcon: () => <CaptionRailIcon size={15} /> },
+  { id: 'scene3d', label: '3D', renderIcon: () => <Scene3DRailIcon size={15} /> },
+];
+
 function AssetThumbnail({
   asset,
   thumbnailPath,
@@ -262,21 +375,16 @@ function AssetThumbnail({
   const src = thumbnailPath ? toAssetSrc(thumbnailPath) : null;
   const showImage = Boolean(src && failedSrc !== src);
   const showWaveform = asset.kind === 'audio' && waveform && waveform.length > 0;
+  const badgeLabel =
+    asset.kind === 'image' ? 'IMG' : formatDuration(asset.durationMs);
 
   return (
     <div
+      className="mediabin-thumb-wrap"
       style={{
-        position: 'relative',
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'center',
-        flexShrink: 0,
-        width: variant === 'grid' ? '100%' : '48px',
-        height: variant === 'grid' ? undefined : '28px',
+        width: variant === 'grid' ? '100%' : '54px',
+        height: variant === 'grid' ? undefined : '32px',
         aspectRatio: variant === 'grid' ? '16 / 9' : undefined,
-        backgroundColor: 'var(--color-bg)',
-        border: 'var(--border-subtle)',
-        overflow: 'hidden',
         color: selected
           ? 'var(--color-text-primary)'
           : 'var(--color-text-secondary)',
@@ -311,6 +419,9 @@ function AssetThumbnail({
       ) : (
         <MediaKindIcon kind={asset.kind} />
       )}
+      {variant === 'grid' && (
+        <span className="mediabin-duration-badge">{badgeLabel}</span>
+      )}
     </div>
   );
 }
@@ -318,6 +429,7 @@ function AssetThumbnail({
 export function MediaBin() {
   const { assets, selectedAssetId, importing, toasts, thumbnails, waveforms } =
     useMediaStore();
+  const [activeTab, setActiveTab] = useState<RailTab>('media');
   const [isDragOver, setIsDragOver] = useState(false);
   const [viewMode, setViewMode] = useState<ViewMode>('grid');
   const [searchQuery, setSearchQuery] = useState('');
@@ -351,6 +463,11 @@ export function MediaBin() {
     });
     return sorted;
   }, [assets, searchQuery, sortMode]);
+
+  const audioAssets = useMemo(
+    () => assets.filter((asset) => asset.kind === 'audio'),
+    [assets],
+  );
 
   useEffect(() => {
     let disposed = false;
@@ -405,465 +522,593 @@ export function MediaBin() {
       ? `${visibleAssets.length}/${assets.length}`
       : `${assets.length}`;
 
+  const activeRailLabel =
+    RAIL_ITEMS.find((item) => item.id === activeTab)?.label ?? '素材';
+
+  const renderAssetList = (items: MediaAsset[]) => {
+    if (viewMode === 'grid') {
+      return (
+        <ul
+          role="listbox"
+          aria-label="Imported media assets"
+          style={{
+            display: 'grid',
+            gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
+            gap: 'var(--space-2)',
+            listStyle: 'none',
+            margin: 0,
+            padding: 0,
+          }}
+        >
+          {items.map((asset) => {
+            const selected = asset.id === selectedAssetId;
+            return (
+              <li
+                key={asset.id}
+                role="option"
+                className="mediabin-card"
+                aria-selected={selected}
+                title={formatAssetTooltip(asset)}
+                onClick={() => selectAsset(asset.id)}
+                onDoubleClick={() => addMediaAssetToTimeline(asset)}
+              >
+                <AssetThumbnail
+                  asset={asset}
+                  thumbnailPath={thumbnails[asset.id]}
+                  waveform={waveforms[asset.id]}
+                  selected={selected}
+                  variant="grid"
+                />
+                <span
+                  style={{
+                    fontSize: 'var(--text-xs)',
+                    fontWeight: 500,
+                    color: 'var(--color-text-primary)',
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  {asset.name}
+                </span>
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: '2px',
+                    minWidth: 0,
+                  }}
+                >
+                  <span
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '4px',
+                      fontFamily: 'var(--font-mono)',
+                      fontSize: '9px',
+                      fontVariantNumeric: 'tabular-nums',
+                      color: 'var(--color-text-secondary)',
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                      minWidth: 0,
+                      flex: 1,
+                    }}
+                  >
+                    <span
+                      aria-hidden="true"
+                      style={{
+                        width: '5px',
+                        height: '5px',
+                        borderRadius: '1px',
+                        backgroundColor: kindAccentColor(asset.kind),
+                        flexShrink: 0,
+                      }}
+                    />
+                    <span
+                      style={{
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
+                      {asset.width !== null && asset.height !== null
+                        ? `${asset.width}×${asset.height}`
+                        : asset.kind === 'audio'
+                          ? asset.audioCodec
+                            ? asset.audioCodec.toUpperCase()
+                            : 'AUDIO'
+                          : 'IMG'}
+                    </span>
+                  </span>
+                  <div style={{ display: 'flex', alignItems: 'center', flexShrink: 0 }}>
+                    <button
+                      type="button"
+                      className="icon-button"
+                      title="タイムラインに追加"
+                      aria-label={`Add ${asset.name} to timeline`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        addMediaAssetToTimeline(asset);
+                      }}
+                      style={{ width: '18px', height: '18px' }}
+                    >
+                      <PlusIcon size={11} />
+                    </button>
+                    <button
+                      type="button"
+                      className="icon-button"
+                      title="素材から削除"
+                      aria-label={`Remove ${asset.name}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        removeAsset(asset.id);
+                      }}
+                      style={{
+                        width: '18px',
+                        height: '18px',
+                        fontSize: '12px',
+                        lineHeight: 1,
+                      }}
+                    >
+                      ×
+                    </button>
+                  </div>
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      );
+    }
+
+    return (
+      <ul
+        role="listbox"
+        aria-label="Imported media assets"
+        style={{
+          display: 'flex',
+          flexDirection: 'column',
+          gap: '4px',
+          listStyle: 'none',
+          margin: 0,
+          padding: 0,
+        }}
+      >
+        {items.map((asset) => {
+          const selected = asset.id === selectedAssetId;
+          return (
+            <li
+              key={asset.id}
+              role="option"
+              aria-selected={selected}
+              title={formatAssetTooltip(asset)}
+              onClick={() => selectAsset(asset.id)}
+              onDoubleClick={() => addMediaAssetToTimeline(asset)}
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 'var(--space-2)',
+                padding: '5px 6px',
+                border: selected
+                  ? '1px solid var(--color-text-primary)'
+                  : 'var(--border-subtle)',
+                borderLeft: `3px solid ${kindAccentColor(asset.kind)}`,
+                borderRadius: 'var(--radius-md)',
+                backgroundColor: selected
+                  ? 'var(--color-surface-active)'
+                  : 'var(--color-panel-elevated)',
+                cursor: 'pointer',
+                minWidth: 0,
+                transition: 'background-color 120ms ease, border-color 120ms ease',
+              }}
+            >
+              <AssetThumbnail
+                asset={asset}
+                thumbnailPath={thumbnails[asset.id]}
+                waveform={waveforms[asset.id]}
+                selected={selected}
+                variant="list"
+              />
+
+              <div
+                style={{
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '2px',
+                  minWidth: 0,
+                  flex: 1,
+                }}
+              >
+                <span
+                  style={{
+                    fontSize: 'var(--text-xs)',
+                    fontWeight: 500,
+                    color: 'var(--color-text-primary)',
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  {asset.name}
+                </span>
+                <span
+                  style={{
+                    fontFamily: 'var(--font-mono)',
+                    fontSize: '10px',
+                    fontVariantNumeric: 'tabular-nums',
+                    color: 'var(--color-text-secondary)',
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  {formatAssetMeta(asset)}
+                </span>
+              </div>
+
+              <button
+                type="button"
+                className="icon-button"
+                title="タイムラインに追加"
+                aria-label={`Add ${asset.name} to timeline`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  addMediaAssetToTimeline(asset);
+                }}
+                style={{ width: '20px', height: '20px', flexShrink: 0 }}
+              >
+                <PlusIcon size={12} />
+              </button>
+
+              <button
+                type="button"
+                className="icon-button"
+                title="素材から削除"
+                aria-label={`Remove ${asset.name}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  removeAsset(asset.id);
+                }}
+                style={{
+                  width: '20px',
+                  height: '20px',
+                  flexShrink: 0,
+                  fontSize: '13px',
+                  lineHeight: 1,
+                }}
+              >
+                ×
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+    );
+  };
+
   return (
     <aside
-      className="panel panel-left"
+      className="panel panel-left mediabin-shell"
       aria-label="Media Bin"
       onDragOver={(e) => e.preventDefault()}
       onDrop={(e) => e.preventDefault()}
     >
-      <div className="panel-header">
-        <span className="panel-title">Media Bin</span>
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: '2px',
-          }}
-        >
-          {assets.length > 0 && (
-            <span className="panel-meta" style={{ marginRight: '4px' }}>
-              {countLabel}
-            </span>
+      <nav className="mediabin-rail" role="tablist" aria-label="素材カテゴリ" aria-orientation="vertical">
+        {RAIL_ITEMS.map((item) => {
+          const isActive = activeTab === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              role="tab"
+              id={`tab-rail-${item.id}`}
+              className="mediabin-rail-btn"
+              aria-selected={isActive}
+              aria-controls="mediabin-tabpanel"
+              title={item.label}
+              onClick={() => setActiveTab(item.id)}
+            >
+              {item.renderIcon()}
+              <span>{item.label}</span>
+            </button>
+          );
+        })}
+      </nav>
+
+      <div className="mediabin-content" id="mediabin-tabpanel" role="tabpanel" aria-labelledby={`tab-rail-${activeTab}`}>
+        <div className="panel-header">
+          <span className="panel-title">{activeRailLabel}</span>
+          {activeTab === 'media' && (
+            <div style={{ display: 'flex', alignItems: 'center', gap: '2px' }}>
+              {assets.length > 0 && (
+                <span className="panel-meta" style={{ marginRight: '4px' }}>
+                  {countLabel}
+                </span>
+              )}
+              <button
+                type="button"
+                className="icon-button"
+                id="btn-media-view-grid"
+                title="グリッド表示"
+                aria-label="Grid view"
+                aria-pressed={viewMode === 'grid'}
+                onClick={() => setViewMode('grid')}
+              >
+                <GridIcon size={12} />
+              </button>
+              <button
+                type="button"
+                className="icon-button"
+                id="btn-media-view-list"
+                title="リスト表示"
+                aria-label="List view"
+                aria-pressed={viewMode === 'list'}
+                onClick={() => setViewMode('list')}
+              >
+                <ListIcon size={12} />
+              </button>
+            </div>
           )}
-          <button
-            type="button"
-            className="icon-button"
-            id="btn-media-view-grid"
-            title="グリッド表示"
-            aria-label="Grid view"
-            aria-pressed={viewMode === 'grid'}
-            onClick={() => setViewMode('grid')}
-          >
-            <GridIcon size={12} />
-          </button>
-          <button
-            type="button"
-            className="icon-button"
-            id="btn-media-view-list"
-            title="リスト表示"
-            aria-label="List view"
-            aria-pressed={viewMode === 'list'}
-            onClick={() => setViewMode('list')}
-          >
-            <ListIcon size={12} />
-          </button>
-          <button
-            type="button"
-            className="icon-button"
-            id="btn-media-import"
-            title="Import media (drag & drop)"
-            aria-label="Import media"
-            onClick={handleImportClick}
-            disabled={importing}
-          >
-            <PlusIcon size={14} />
-          </button>
+          {activeTab === 'audio' && audioAssets.length > 0 && (
+            <span className="panel-meta">{audioAssets.length}</span>
+          )}
         </div>
-      </div>
 
-      {assets.length > 0 && (
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: 'var(--space-1)',
-            padding: 'var(--space-2) var(--space-3)',
-            borderBottom: 'var(--border-subtle)',
-            backgroundColor: 'var(--color-panel)',
-            flexShrink: 0,
-          }}
-        >
-          <input
-            type="search"
-            id="input-media-search"
-            aria-label="素材を名前で検索"
-            placeholder="名前で検索..."
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            style={{
-              flex: 1,
-              minWidth: 0,
-              height: '24px',
-              padding: '0 6px',
-              border: 'var(--border-default)',
-              borderRadius: 'var(--radius-xs)',
-              backgroundColor: 'var(--color-bg)',
-              color: 'var(--color-text-primary)',
-              fontFamily: 'var(--font-sans)',
-              fontSize: 'var(--text-xs)',
-              outline: 'none',
-            }}
-          />
-          <select
-            id="select-media-sort"
-            aria-label="素材の並び替え"
-            value={sortMode}
-            onChange={(e) => setSortMode(e.target.value as SortMode)}
-            style={{
-              height: '24px',
-              maxWidth: '88px',
-              padding: '0 4px',
-              border: 'var(--border-default)',
-              borderRadius: 'var(--radius-xs)',
-              backgroundColor: 'var(--color-bg)',
-              color: 'var(--color-text-secondary)',
-              fontFamily: 'var(--font-sans)',
-              fontSize: '10px',
-              cursor: 'pointer',
-              outline: 'none',
-              flexShrink: 0,
-            }}
-          >
-            <option value="added">追加順</option>
-            <option value="name-asc">名前 ↑</option>
-            <option value="name-desc">名前 ↓</option>
-            <option value="duration-desc">長さ ↓</option>
-            <option value="kind">種別</option>
-          </select>
-        </div>
-      )}
+        {activeTab === 'media' && (
+          <>
+            <div className="mediabin-toolbar">
+              <button
+                type="button"
+                className="mediabin-import-cta"
+                id="btn-media-import"
+                title="ファイルを追加 (ドラッグ＆ドロップ対応)"
+                onClick={handleImportClick}
+                disabled={importing}
+              >
+                <PlusIcon size={14} />
+                <span>{importing ? '読み込み中...' : 'インポート'}</span>
+              </button>
 
-      <div
-        className="panel-body"
-        style={{
-          outline: isDragOver ? '1px dashed var(--color-text-secondary)' : 'none',
-          outlineOffset: '-6px',
-          backgroundColor: isDragOver
-            ? 'var(--color-panel-elevated)'
-            : 'transparent',
-          transition: 'background-color 120ms ease',
-        }}
-      >
-        {assets.length === 0 ? (
-          <div
-            className="mediabin-empty"
-            style={{
-              borderColor: isDragOver
-                ? 'var(--color-text-secondary)'
-                : undefined,
-            }}
-          >
-            <FilmIcon size={20} className="mediabin-empty-icon" />
-            <p className="empty-heading">
-              {importing ? 'Importing...' : isDragOver ? 'Drop media files' : 'No media assets'}
-            </p>
-            <p className="empty-hint">
-              動画・画像・音声をドラッグ＆ドロップして追加
-            </p>
+              <div className="mediabin-search-row">
+                <div className="mediabin-search-wrap">
+                  <span className="mediabin-search-icon" aria-hidden="true">
+                    <SearchIcon size={12} />
+                  </span>
+                  <input
+                    type="search"
+                    id="input-media-search"
+                    className="mediabin-search-input"
+                    aria-label="素材を名前で検索"
+                    placeholder="素材を検索..."
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                  />
+                </div>
+                <select
+                  id="select-media-sort"
+                  className="mediabin-sort-select"
+                  aria-label="素材の並び替え"
+                  value={sortMode}
+                  onChange={(e) => setSortMode(e.target.value as SortMode)}
+                >
+                  <option value="added">追加順</option>
+                  <option value="name-asc">名前 ↑</option>
+                  <option value="name-desc">名前 ↓</option>
+                  <option value="duration-desc">長さ ↓</option>
+                  <option value="kind">種別</option>
+                </select>
+              </div>
+            </div>
+
+            <div
+              className="panel-body"
+              style={{
+                outline: isDragOver ? '1px dashed var(--color-text-secondary)' : 'none',
+                outlineOffset: '-6px',
+                backgroundColor: isDragOver
+                  ? 'var(--color-panel-elevated)'
+                  : 'transparent',
+                transition: 'background-color 120ms ease',
+              }}
+            >
+              {assets.length === 0 ? (
+                <div
+                  className="mediabin-empty"
+                  style={{
+                    borderRadius: 'var(--radius-md)',
+                    borderColor: isDragOver
+                      ? 'var(--color-text-secondary)'
+                      : undefined,
+                  }}
+                >
+                  <FilmIcon size={20} className="mediabin-empty-icon" />
+                  <p className="empty-heading">
+                    {importing
+                      ? '読み込み中...'
+                      : isDragOver
+                        ? 'ここにドロップして追加'
+                        : '素材がありません'}
+                  </p>
+                  <p className="empty-hint">
+                    動画・画像・音声をドラッグ＆ドロップして追加
+                  </p>
+                  <button
+                    type="button"
+                    className="ghost-button"
+                    id="btn-media-dropzone-import"
+                    onClick={handleImportClick}
+                    disabled={importing}
+                    style={{ borderRadius: 'var(--radius-sm)' }}
+                  >
+                    <UploadIcon size={13} />
+                    <span>インポート</span>
+                  </button>
+                </div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                  {importing && (
+                    <div
+                      style={{
+                        padding: 'var(--space-1) var(--space-2)',
+                        marginBottom: 'var(--space-1)',
+                        border: 'var(--border-subtle)',
+                        borderRadius: 'var(--radius-sm)',
+                        backgroundColor: 'var(--color-bg)',
+                        color: 'var(--color-text-secondary)',
+                        fontFamily: 'var(--font-mono)',
+                        fontSize: 'var(--text-xs)',
+                      }}
+                    >
+                      読み込み中...
+                    </div>
+                  )}
+                  {visibleAssets.length === 0 ? (
+                    <div
+                      style={{
+                        padding: 'var(--space-4) var(--space-2)',
+                        textAlign: 'center',
+                        color: 'var(--color-text-secondary)',
+                        fontSize: 'var(--text-xs)',
+                      }}
+                    >
+                      一致する素材がありません
+                    </div>
+                  ) : (
+                    renderAssetList(visibleAssets)
+                  )}
+                  {isDragOver && (
+                    <div
+                      style={{
+                        marginTop: 'var(--space-2)',
+                        padding: 'var(--space-2)',
+                        border: '1px dashed var(--color-text-secondary)',
+                        borderRadius: 'var(--radius-sm)',
+                        textAlign: 'center',
+                        fontSize: 'var(--text-xs)',
+                        color: 'var(--color-text-secondary)',
+                      }}
+                    >
+                      ドロップして追加
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </>
+        )}
+
+        {activeTab === 'text' && (
+          <div className="panel-body" style={{ gap: 'var(--space-2)' }}>
             <button
               type="button"
-              className="ghost-button"
-              id="btn-media-dropzone-import"
+              className="mediabin-import-cta"
+              id="btn-rail-add-text"
+              onClick={() => addTextClip()}
+            >
+              <PlusIcon size={14} />
+              <span>テキストを追加</span>
+            </button>
+            <div className="mediabin-section-placeholder">
+              <TextRailIcon size={18} />
+              <p className="empty-heading">テキスト / テロップ</p>
+              <p className="empty-hint">
+                再生ヘッド位置のテキストトラックにクリップを配置し、右のインスペクタで編集します。
+              </p>
+              <button
+                type="button"
+                className="ghost-button"
+                onClick={() => addTrack('text')}
+                style={{ borderRadius: 'var(--radius-sm)' }}
+              >
+                <PlusIcon size={12} />
+                <span>テキストトラック追加</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {activeTab === 'audio' && (
+          <div className="panel-body" style={{ gap: 'var(--space-2)' }}>
+            <button
+              type="button"
+              className="mediabin-import-cta"
+              id="btn-rail-audio-import"
               onClick={handleImportClick}
               disabled={importing}
             >
-              <UploadIcon size={13} />
-              <span>Import</span>
+              <PlusIcon size={14} />
+              <span>音声をインポート</span>
             </button>
-          </div>
-        ) : (
-          <div
-            style={{
-              display: 'flex',
-              flexDirection: 'column',
-              gap: '2px',
-            }}
-          >
-            {importing && (
-              <div
-                style={{
-                  padding: 'var(--space-1) var(--space-2)',
-                  marginBottom: 'var(--space-1)',
-                  border: 'var(--border-subtle)',
-                  backgroundColor: 'var(--color-bg)',
-                  color: 'var(--color-text-secondary)',
-                  fontFamily: 'var(--font-mono)',
-                  fontSize: 'var(--text-xs)',
-                }}
-              >
-                読み込み中...
-              </div>
-            )}
-            {visibleAssets.length === 0 ? (
-              <div
-                style={{
-                  padding: 'var(--space-4) var(--space-2)',
-                  textAlign: 'center',
-                  color: 'var(--color-text-secondary)',
-                  fontSize: 'var(--text-xs)',
-                }}
-              >
-                一致する素材がありません
-              </div>
-            ) : viewMode === 'grid' ? (
-              <ul
-                role="listbox"
-                aria-label="Imported media assets"
-                style={{
-                  display: 'grid',
-                  gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
-                  gap: 'var(--space-2)',
-                  listStyle: 'none',
-                  margin: 0,
-                  padding: 0,
-                }}
-              >
-                {visibleAssets.map((asset) => {
-                  const selected = asset.id === selectedAssetId;
-                  return (
-                    <li
-                      key={asset.id}
-                      role="option"
-                      aria-selected={selected}
-                      title={formatAssetTooltip(asset)}
-                      onClick={() => selectAsset(asset.id)}
-                      onDoubleClick={() => addMediaAssetToTimeline(asset)}
-                      style={{
-                        display: 'flex',
-                        flexDirection: 'column',
-                        gap: '4px',
-                        padding: '4px',
-                        border: selected
-                          ? '1px solid var(--color-text-primary)'
-                          : 'var(--border-subtle)',
-                        borderTop: `2px solid ${kindAccentColor(asset.kind)}`,
-                        borderRadius: 'var(--radius-xs)',
-                        backgroundColor: selected
-                          ? 'var(--color-surface-active)'
-                          : 'var(--color-panel-elevated)',
-                        cursor: 'pointer',
-                        minWidth: 0,
-                        transition: 'background-color 120ms ease',
-                      }}
-                    >
-                      <AssetThumbnail
-                        asset={asset}
-                        thumbnailPath={thumbnails[asset.id]}
-                        waveform={waveforms[asset.id]}
-                        selected={selected}
-                        variant="grid"
-                      />
-                      <span
-                        style={{
-                          fontSize: 'var(--text-xs)',
-                          fontWeight: 500,
-                          color: 'var(--color-text-primary)',
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                          whiteSpace: 'nowrap',
-                        }}
-                      >
-                        {asset.name}
-                      </span>
-                      <div
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          gap: '2px',
-                          minWidth: 0,
-                        }}
-                      >
-                        <span
-                          style={{
-                            fontFamily: 'var(--font-mono)',
-                            fontSize: '9px',
-                            fontVariantNumeric: 'tabular-nums',
-                            color: 'var(--color-text-secondary)',
-                            overflow: 'hidden',
-                            textOverflow: 'ellipsis',
-                            whiteSpace: 'nowrap',
-                            minWidth: 0,
-                            flex: 1,
-                          }}
-                        >
-                          {formatAssetMeta(asset)}
-                        </span>
-                        <div style={{ display: 'flex', alignItems: 'center', flexShrink: 0 }}>
-                          <button
-                            type="button"
-                            className="icon-button"
-                            title="Add to Timeline"
-                            aria-label={`Add ${asset.name} to timeline`}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              addMediaAssetToTimeline(asset);
-                            }}
-                            style={{
-                              width: '18px',
-                              height: '18px',
-                            }}
-                          >
-                            <PlusIcon size={11} />
-                          </button>
-                          <button
-                            type="button"
-                            className="icon-button"
-                            title="Remove from Media Bin"
-                            aria-label={`Remove ${asset.name}`}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              removeAsset(asset.id);
-                            }}
-                            style={{
-                              width: '18px',
-                              height: '18px',
-                              fontSize: '12px',
-                              lineHeight: 1,
-                            }}
-                          >
-                            ×
-                          </button>
-                        </div>
-                      </div>
-                    </li>
-                  );
-                })}
-              </ul>
+            {audioAssets.length > 0 ? (
+              renderAssetList(audioAssets)
             ) : (
-              <ul
-                role="listbox"
-                aria-label="Imported media assets"
-                style={{
-                  display: 'flex',
-                  flexDirection: 'column',
-                  listStyle: 'none',
-                  margin: 0,
-                  padding: 0,
-                  borderTop: 'var(--border-subtle)',
-                }}
-              >
-                {visibleAssets.map((asset) => {
-                  const selected = asset.id === selectedAssetId;
-                  return (
-                    <li
-                      key={asset.id}
-                      role="option"
-                      aria-selected={selected}
-                      title={formatAssetTooltip(asset)}
-                      onClick={() => selectAsset(asset.id)}
-                      onDoubleClick={() => addMediaAssetToTimeline(asset)}
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: 'var(--space-2)',
-                        padding: '6px var(--space-2)',
-                        borderBottom: 'var(--border-subtle)',
-                        borderLeft: `2px solid ${kindAccentColor(asset.kind)}`,
-                        backgroundColor: selected
-                          ? 'var(--color-surface-active)'
-                          : 'transparent',
-                        cursor: 'pointer',
-                        minWidth: 0,
-                        transition: 'background-color 120ms ease',
-                      }}
-                    >
-                      <AssetThumbnail
-                        asset={asset}
-                        thumbnailPath={thumbnails[asset.id]}
-                        waveform={waveforms[asset.id]}
-                        selected={selected}
-                        variant="list"
-                      />
-
-                      <div
-                        style={{
-                          display: 'flex',
-                          flexDirection: 'column',
-                          gap: '2px',
-                          minWidth: 0,
-                          flex: 1,
-                        }}
-                      >
-                        <span
-                          style={{
-                            fontSize: 'var(--text-xs)',
-                            fontWeight: 500,
-                            color: 'var(--color-text-primary)',
-                            overflow: 'hidden',
-                            textOverflow: 'ellipsis',
-                            whiteSpace: 'nowrap',
-                          }}
-                        >
-                          {asset.name}
-                        </span>
-                        <span
-                          style={{
-                            fontFamily: 'var(--font-mono)',
-                            fontSize: '10px',
-                            fontVariantNumeric: 'tabular-nums',
-                            color: 'var(--color-text-secondary)',
-                            overflow: 'hidden',
-                            textOverflow: 'ellipsis',
-                            whiteSpace: 'nowrap',
-                          }}
-                        >
-                          {formatAssetMeta(asset)}
-                        </span>
-                      </div>
-
-                      <button
-                        type="button"
-                        className="icon-button"
-                        title="Add to Timeline"
-                        aria-label={`Add ${asset.name} to timeline`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          addMediaAssetToTimeline(asset);
-                        }}
-                        style={{
-                          width: '20px',
-                          height: '20px',
-                          flexShrink: 0,
-                        }}
-                      >
-                        <PlusIcon size={12} />
-                      </button>
-
-                      <button
-                        type="button"
-                        className="icon-button"
-                        title="Remove from Media Bin"
-                        aria-label={`Remove ${asset.name}`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          removeAsset(asset.id);
-                        }}
-                        style={{
-                          width: '20px',
-                          height: '20px',
-                          flexShrink: 0,
-                          fontSize: '13px',
-                          lineHeight: 1,
-                        }}
-                      >
-                        ×
-                      </button>
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
-            {isDragOver && (
-              <div
-                style={{
-                  marginTop: 'var(--space-2)',
-                  padding: 'var(--space-2)',
-                  border: '1px dashed var(--color-text-secondary)',
-                  textAlign: 'center',
-                  fontSize: 'var(--text-xs)',
-                  color: 'var(--color-text-secondary)',
-                }}
-              >
-                ドロップして追加
+              <div className="mediabin-section-placeholder">
+                <AudioRailIcon size={18} />
+                <p className="empty-heading">音声素材がありません</p>
+                <p className="empty-hint">
+                  音声ファイルをドロップするか、音声トラックを追加して配置してください。
+                </p>
+                <button
+                  type="button"
+                  className="ghost-button"
+                  onClick={() => addTrack('audio')}
+                  style={{ borderRadius: 'var(--radius-sm)' }}
+                >
+                  <PlusIcon size={12} />
+                  <span>音声トラック追加</span>
+                </button>
               </div>
             )}
           </div>
         )}
+
+        {activeTab === 'caption' && (
+          <div className="panel-body" style={{ gap: 'var(--space-2)' }}>
+            <button
+              type="button"
+              className="mediabin-import-cta"
+              id="btn-rail-add-caption"
+              onClick={() => addTextClip()}
+            >
+              <PlusIcon size={14} />
+              <span>テキストで字幕を追加</span>
+            </button>
+            <div className="mediabin-section-placeholder">
+              <CaptionRailIcon size={18} />
+              <p className="empty-heading">字幕（準備中）</p>
+              <p className="empty-hint">
+                自動字幕生成は今後対応予定です。現在はテキストクリップで字幕を作成できます。
+              </p>
+            </div>
+          </div>
+        )}
+
+        {activeTab === 'scene3d' && (
+          <div className="panel-body" style={{ gap: 'var(--space-2)' }}>
+            <div className="mediabin-section-placeholder">
+              <Scene3DRailIcon size={18} />
+              <p className="empty-heading">3Dシーン（準備中）</p>
+              <p className="empty-hint">
+                3Dアセットのライブラリと編集機能は今後対応予定です。
+              </p>
+              <button
+                type="button"
+                className="ghost-button"
+                id="btn-rail-add-3d-track"
+                onClick={() => addTrack('scene3d')}
+                style={{ borderRadius: 'var(--radius-sm)' }}
+              >
+                <PlusIcon size={12} />
+                <span>3Dトラック追加</span>
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
-      {toasts.length > 0 && (
+            {toasts.length > 0 && (
         <div
           aria-live="polite"
           style={{

@@ -1950,8 +1950,9 @@ export function Timeline({ radialOpen = false }: TimelineProps = {}) {
       <div className="timeline-toolbar" style={{ gap: 'var(--space-2)' }}>
         <div
           className="toolbar-group"
-          aria-label="Timeline tools"
+          aria-label="Timeline operations"
           style={{
+            flex: '1 1 auto',
             minWidth: 0,
             overflowX: 'auto',
             overflowY: 'hidden',
@@ -2063,6 +2064,23 @@ export function Timeline({ radialOpen = false }: TimelineProps = {}) {
           />
           <span className="toolbar-divider" aria-hidden="true" />
           <ToolbarButton
+            id="btn-add-text"
+            label="テキスト追加"
+            title="再生ヘッド位置の T1 にテキストを追加"
+            icon={<TextIcon size={13} />}
+            onClick={() => {
+              addTextClip();
+            }}
+          />
+        </div>
+
+        <div
+          className="toolbar-group"
+          aria-label="Snap and radial tool"
+          style={{ flexShrink: 0, gap: '6px' }}
+        >
+          <span className="toolbar-divider" aria-hidden="true" style={{ margin: 0 }} />
+          <ToolbarButton
             id="btn-tool-snap"
             label="スナップ"
             title={
@@ -2074,109 +2092,12 @@ export function Timeline({ radialOpen = false }: TimelineProps = {}) {
             active={snapEnabled}
             onClick={toggleSnap}
           />
-          <span className="toolbar-divider" aria-hidden="true" />
-          <ToolbarButton
-            id="btn-add-text"
-            label="テキスト追加"
-            title="再生ヘッド位置の T1 にテキストを追加"
-            icon={<TextIcon size={13} />}
-            onClick={() => {
-              addTextClip();
-            }}
-          />
-          <span className="toolbar-divider" aria-hidden="true" />
-          <div ref={addMenuRef} style={{ position: 'relative', flexShrink: 0 }}>
-            <button
-              ref={addButtonRef}
-              type="button"
-              id="btn-track-add"
-              aria-haspopup="menu"
-              aria-expanded={addMenuOpen}
-              onClick={handleToggleAddMenu}
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: '4px',
-                height: '24px',
-                padding: '0 var(--space-2)',
-                border: 'var(--border-default)',
-                borderRadius: 'var(--radius-xs)',
-                backgroundColor: addMenuOpen
-                  ? 'var(--color-surface-active)'
-                  : 'var(--color-bg)',
-                color: 'var(--color-text-primary)',
-                fontSize: 'var(--text-xs)',
-                fontWeight: 500,
-                whiteSpace: 'nowrap',
-              }}
-            >
-              <span>＋ トラック追加</span>
-            </button>
-
-            {addMenuOpen &&
-              createPortal(
-                <div
-                  ref={addMenuPopupRef}
-                  role="menu"
-                  aria-label="トラック種別を選択"
-                  style={{
-                    position: 'fixed',
-                    top: `${addMenuPos?.top ?? 0}px`,
-                    left: `${addMenuPos?.left ?? 0}px`,
-                    zIndex: 1000,
-                    minWidth: `${ADD_MENU_MIN_WIDTH_PX}px`,
-                    padding: '2px',
-                    border: '1px solid var(--color-border, #262626)',
-                    borderRadius: 'var(--radius-xs)',
-                    backgroundColor: 'var(--color-panel, #121212)',
-                    color: 'var(--color-text-primary)',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    visibility: addMenuPos ? 'visible' : 'hidden',
-                  }}
-                >
-                  {ADD_TRACK_OPTIONS.map((option) => (
-                    <button
-                      key={option.kind}
-                      type="button"
-                      role="menuitem"
-                      onClick={() => handleAddTrack(option.kind)}
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: 'var(--space-2)',
-                        width: '100%',
-                        padding: '6px var(--space-2)',
-                        fontSize: 'var(--text-xs)',
-                        color: 'var(--color-text-primary)',
-                        textAlign: 'left',
-                        borderRadius: 'var(--radius-xs)',
-                      }}
-                      onMouseEnter={(e) => {
-                        e.currentTarget.style.backgroundColor =
-                          'var(--color-surface-hover)';
-                      }}
-                      onMouseLeave={(e) => {
-                        e.currentTarget.style.backgroundColor = 'transparent';
-                      }}
-                    >
-                      <span
-                        aria-hidden="true"
-                        style={{
-                          width: '8px',
-                          height: '8px',
-                          borderRadius: '1px',
-                          backgroundColor: `var(${TRACK_COLOR_VAR[option.kind]})`,
-                          flexShrink: 0,
-                        }}
-                      />
-                      <span>{option.label}</span>
-                    </button>
-                  ))}
-                </div>,
-                document.body,
-              )}
-          </div>
+          <span
+            className="timeline-tab-hint"
+            title="Tab長押しでラジアルツールメニューを表示"
+          >
+            Tab: ツール
+          </span>
         </div>
 
         <div
@@ -2184,19 +2105,6 @@ export function Timeline({ radialOpen = false }: TimelineProps = {}) {
           aria-label="Timeline zoom"
           style={{ flexShrink: 0 }}
         >
-          <span
-            title="Tab長押しでラジアルツールメニューを表示"
-            style={{
-              fontFamily: 'var(--font-mono)',
-              fontSize: '10px',
-              color: 'var(--color-text-muted)',
-              letterSpacing: '0.02em',
-              whiteSpace: 'nowrap',
-              padding: '0 4px',
-            }}
-          >
-            Tab: ツール
-          </span>
           <span className="toolbar-divider" aria-hidden="true" />
           <button
             type="button"
@@ -2235,14 +2143,8 @@ export function Timeline({ radialOpen = false }: TimelineProps = {}) {
 
           <div
             ref={trackHeadersScrollRef}
+            className="track-headers-list"
             onWheel={handleHeaderWheel}
-            style={{
-              display: 'flex',
-              flexDirection: 'column',
-              flex: 1,
-              minHeight: 0,
-              overflow: 'hidden',
-            }}
           >
             {tracks.map((track) => {
               const color = `var(${TRACK_COLOR_VAR[track.kind]})`;
@@ -2271,20 +2173,12 @@ export function Timeline({ radialOpen = false }: TimelineProps = {}) {
                   />
                   <div
                     className="track-header-content"
-                    style={{ padding: '0 3px 0 5px', gap: '3px' }}
+                    style={{ padding: '0 4px 0 8px', gap: '4px' }}
                   >
                     <div
                       className="track-id-group"
                       style={{ gap: '4px', minWidth: 0 }}
                     >
-                      <span
-                        className="track-kind-dot"
-                        style={{
-                          backgroundColor: color,
-                          opacity: track.hidden ? 0.35 : 1,
-                        }}
-                        aria-hidden="true"
-                      />
                       <span
                         className="track-id"
                         style={{
@@ -2436,6 +2330,85 @@ export function Timeline({ radialOpen = false }: TimelineProps = {}) {
                 </div>
               );
             })}
+          </div>
+
+          <div ref={addMenuRef} className="track-add-footer">
+            <button
+              ref={addButtonRef}
+              type="button"
+              id="btn-track-add"
+              className="track-add-footer-btn"
+              aria-haspopup="menu"
+              aria-expanded={addMenuOpen}
+              onClick={handleToggleAddMenu}
+            >
+              <PlusIcon size={12} />
+              <span>トラック追加</span>
+            </button>
+
+            {addMenuOpen &&
+              createPortal(
+                <div
+                  ref={addMenuPopupRef}
+                  role="menu"
+                  aria-label="トラック種別を選択"
+                  style={{
+                    position: 'fixed',
+                    top: `${addMenuPos?.top ?? 0}px`,
+                    left: `${addMenuPos?.left ?? 0}px`,
+                    zIndex: 1000,
+                    minWidth: `${ADD_MENU_MIN_WIDTH_PX}px`,
+                    padding: '2px',
+                    border: '1px solid var(--color-border, #262626)',
+                    borderRadius: 'var(--radius-sm)',
+                    backgroundColor: 'var(--color-panel, #121212)',
+                    color: 'var(--color-text-primary)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    visibility: addMenuPos ? 'visible' : 'hidden',
+                  }}
+                >
+                  {ADD_TRACK_OPTIONS.map((option) => (
+                    <button
+                      key={option.kind}
+                      type="button"
+                      role="menuitem"
+                      onClick={() => handleAddTrack(option.kind)}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 'var(--space-2)',
+                        width: '100%',
+                        padding: '6px var(--space-2)',
+                        fontSize: 'var(--text-xs)',
+                        color: 'var(--color-text-primary)',
+                        textAlign: 'left',
+                        borderRadius: 'var(--radius-xs)',
+                      }}
+                      onMouseEnter={(e) => {
+                        e.currentTarget.style.backgroundColor =
+                          'var(--color-surface-hover)';
+                      }}
+                      onMouseLeave={(e) => {
+                        e.currentTarget.style.backgroundColor = 'transparent';
+                      }}
+                    >
+                      <span
+                        aria-hidden="true"
+                        style={{
+                          width: '8px',
+                          height: '8px',
+                          borderRadius: '1px',
+                          backgroundColor: `var(${TRACK_COLOR_VAR[option.kind]})`,
+                          flexShrink: 0,
+                        }}
+                      />
+                      <span>{option.label}</span>
+                    </button>
+                  ))}
+                </div>,
+                document.body,
+              )}
           </div>
         </div>
 
