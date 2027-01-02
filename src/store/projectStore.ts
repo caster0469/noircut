@@ -302,12 +302,25 @@ function parseProjectFileData(raw: unknown): ProjectFileData {
             ? DEFAULT_FADE_OUT_SEC
             : undefined;
 
+      const normalizedSourceDurationMs =
+        typeof rawClip.sourceDurationMs === 'number' &&
+        Number.isFinite(rawClip.sourceDurationMs) &&
+        rawClip.sourceDurationMs > 0
+          ? Math.max(1, Math.round(rawClip.sourceDurationMs))
+          : undefined;
+
+      const { sourceDurationMs: _rawSourceDurationMs, ...clipRest } =
+        rawClip as unknown as Clip;
+
       return {
-        ...(rawClip as unknown as Clip),
+        ...clipRest,
         trackId: typeof rawClip.trackId === 'string' ? rawClip.trackId : trackId,
         kind: clipKind,
         startMs: Math.max(0, Math.round(rawClip.startMs)),
         durationMs: Math.max(1, Math.round(rawClip.durationMs)),
+        ...(normalizedSourceDurationMs !== undefined
+          ? { sourceDurationMs: normalizedSourceDurationMs }
+          : {}),
         ...(normalizedPlaybackRate !== undefined
           ? { playbackRate: normalizedPlaybackRate }
           : {}),
