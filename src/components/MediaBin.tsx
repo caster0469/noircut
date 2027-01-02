@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+  type ReactNode,
+} from 'react';
 import { convertFileSrc, invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
@@ -107,7 +115,7 @@ function formatAssetTooltip(asset: MediaAsset): string {
   }
 
   lines.push(details.join(' / '));
-  lines.push('ダブルクリックまたは＋ボタンでタイムラインに追加');
+  lines.push('タイムラインへドラッグ、ダブルクリック、または＋ボタンで追加');
   return lines.join('\n');
 }
 
@@ -1295,7 +1303,11 @@ function WhisperSetupPanel() {
   );
 }
 
-export function MediaBin() {
+export interface MediaBinProps {
+  onStartMediaDrag?: (asset: MediaAsset, e: ReactPointerEvent<HTMLElement>) => void;
+}
+
+export function MediaBin({ onStartMediaDrag }: MediaBinProps = {}) {
   const { assets, selectedAssetId, importing, toasts, thumbnails, waveforms } =
     useMediaStore();
   const [activeTab, setActiveTab] = useState<RailTab>('media');
@@ -1448,6 +1460,13 @@ export function MediaBin() {
                 className="mediabin-card"
                 aria-selected={selected}
                 title={formatAssetTooltip(asset)}
+                draggable={false}
+                onDragStart={(e) => e.preventDefault()}
+                onPointerDown={(e) => {
+                  if (e.button !== 0) return;
+                  if ((e.target as HTMLElement | null)?.closest('button')) return;
+                  onStartMediaDrag?.(asset, e);
+                }}
                 onClick={() => selectAsset(asset.id)}
                 onDoubleClick={() => addMediaAssetToTimeline(asset)}
               >
@@ -1583,6 +1602,13 @@ export function MediaBin() {
               role="option"
               aria-selected={selected}
               title={formatAssetTooltip(asset)}
+              draggable={false}
+              onDragStart={(e) => e.preventDefault()}
+              onPointerDown={(e) => {
+                if (e.button !== 0) return;
+                if ((e.target as HTMLElement | null)?.closest('button')) return;
+                onStartMediaDrag?.(asset, e);
+              }}
               onClick={() => selectAsset(asset.id)}
               onDoubleClick={() => addMediaAssetToTimeline(asset)}
               style={{

@@ -7,7 +7,7 @@ import type {
   TrackKind,
   Transform,
 } from '../types/project';
-import { showToast } from './mediaStore';
+import { getMediaState, showToast } from './mediaStore';
 
 export type TimelineTool = 'select' | 'split';
 
@@ -380,6 +380,42 @@ function mediaKindToTrackKind(kind: MediaAsset['kind']): TrackKind {
   }
 }
 
+export function isTrackCompatibleWithMedia(
+  trackKind: TrackKind,
+  mediaKind: MediaAsset['kind'],
+): boolean {
+  if (mediaKind === 'audio') {
+    return trackKind === 'audio' || trackKind === 'bgm';
+  }
+  return trackKind === 'video';
+}
+
+const IMAGE_EXTENSIONS = new Set([
+  'png',
+  'jpg',
+  'jpeg',
+  'webp',
+  'bmp',
+  'gif',
+  'tif',
+  'tiff',
+  'avif',
+  'heic',
+  'heif',
+]);
+
+function isImageClip(clip: Clip): boolean {
+  if (!clip.sourcePath) return false;
+  const key = normalizeClipPathKey(clip.sourcePath);
+  const asset = getMediaState().assets.find(
+    (item) => normalizeClipPathKey(item.path) === key,
+  );
+  if (asset) return asset.kind === 'image';
+  const dot = key.lastIndexOf('.');
+  const ext = dot >= 0 ? key.slice(dot + 1).toLowerCase() : '';
+  return IMAGE_EXTENSIONS.has(ext);
+}
+
 function hasOverlap(
   clips: Clip[],
   startMs: number,
@@ -681,20 +717,22 @@ export function addMediaAssetToTimeline(
 
   if (options?.trackId) {
     const candidate = state.tracks.find((t) => t.id === options.trackId);
-    if (candidate && candidate.kind === targetKind) {
+    if (candidate && isTrackCompatibleWithMedia(candidate.kind, asset.kind)) {
       targetTrack = candidate;
     }
   }
 
   if (!targetTrack && state.selectedTrackId) {
     const candidate = state.tracks.find((t) => t.id === state.selectedTrackId);
-    if (candidate && candidate.kind === targetKind) {
+    if (candidate && isTrackCompatibleWithMedia(candidate.kind, asset.kind)) {
       targetTrack = candidate;
     }
   }
 
   if (!targetTrack) {
-    targetTrack = state.tracks.find((t) => t.kind === targetKind);
+    targetTrack = state.tracks.find((t) =>
+      isTrackCompatibleWithMedia(t.kind, asset.kind),
+    );
   }
 
   const preAddSnapshot = captureSnapshot();
@@ -739,7 +777,7 @@ export function addMediaAssetToTimeline(
     durationMs,
     sourcePath: asset.path,
     sourceInMs: 0,
-    sourceDurationMs: durationMs,
+    ...(asset.kind !== 'image' ? { sourceDurationMs: durationMs } : {}),
     ...(targetTrack.kind === 'video'
       ? {
           transform: { ...DEFAULT_TRANSFORM },
@@ -853,6 +891,7 @@ export function trimClip(
   const { clip, track } = location;
   const clipEnd = clip.startMs + clip.durationMs;
   const rate = getSafePlaybackRate(clip.playbackRate);
+  const isImage = isImageClip(clip);
   let updatedClip: Clip;
 
   if (edge === 'right') {
@@ -861,20 +900,28 @@ export function trimClip(
       Math.round(newEdgeMs) - clip.startMs,
     );
     if (nextDuration === clip.durationMs) return false;
-    updatedClip = {
-      ...clip,
-      durationMs: nextDuration,
-      ...(clip.sourcePath !== undefined
-        ? { sourceDurationMs: Math.max(1, Math.round(nextDuration * rate)) }
-        : {}),
-    };
+    if (isImage) {
+      const { sourceDurationMs: _ignoredSourceDur, ...clipBase } = clip;
+      updatedClip = {
+        ...clipBase,
+        durationMs: nextDuration,
+      };
+    } else {
+      updatedClip = {
+        ...clip,
+        durationMs: nextDuration,
+        ...(clip.sourcePath !== undefined
+          ? { sourceDurationMs: Math.max(1, Math.round(nextDuration * rate)) }
+          : {}),
+      };
+    }
   } else {
     let desiredStart = Math.round(
       Math.max(0, Math.min(newEdgeMs, clipEnd - MIN_CLIP_DURATION_MS)),
     );
     let delta = desiredStart - clip.startMs;
 
-    if (clip.sourcePath !== undefined && clip.sourceInMs !== undefined) {
+    if (!isImage && clip.sourcePath !== undefined && clip.sourceInMs !== undefined) {
       const minDelta = -Math.floor(clip.sourceInMs / rate);
       if (delta < minDelta) {
         delta = minDelta;
@@ -884,21 +931,31 @@ export function trimClip(
 
     if (desiredStart === clip.startMs) return false;
     const nextDuration = clipEnd - desiredStart;
-    const deltaSource = Math.round(delta * rate);
-    const prevSourceDurationMs = getClipSourceDurationMs(clip);
-    updatedClip = {
-      ...clip,
-      startMs: desiredStart,
-      durationMs: nextDuration,
-      ...(clip.sourceInMs !== undefined
-        ? { sourceInMs: Math.max(0, clip.sourceInMs + deltaSource) }
-        : {}),
-      ...(clip.sourcePath !== undefined
-        ? {
-            sourceDurationMs: Math.max(1, prevSourceDurationMs - deltaSource),
-          }
-        : {}),
-    };
+    if (isImage) {
+      const { sourceDurationMs: _ignoredSourceDur, ...clipBase } = clip;
+      updatedClip = {
+        ...clipBase,
+        startMs: desiredStart,
+        durationMs: nextDuration,
+        ...(clip.sourceInMs !== undefined ? { sourceInMs: 0 } : {}),
+      };
+    } else {
+      const deltaSource = Math.round(delta * rate);
+      const prevSourceDurationMs = getClipSourceDurationMs(clip);
+      updatedClip = {
+        ...clip,
+        startMs: desiredStart,
+        durationMs: nextDuration,
+        ...(clip.sourceInMs !== undefined
+          ? { sourceInMs: Math.max(0, clip.sourceInMs + deltaSource) }
+          : {}),
+        ...(clip.sourcePath !== undefined
+          ? {
+              sourceDurationMs: Math.max(1, prevSourceDurationMs - deltaSource),
+            }
+          : {}),
+      };
+    }
   }
 
   recordHistoryIfUnbatched();
