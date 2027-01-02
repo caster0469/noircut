@@ -3,8 +3,15 @@
 
 fn main() {
     #[cfg(target_os = "linux")]
-    if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
-        std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+    {
+        if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
+            std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+        }
+        if std::env::var_os("WAYLAND_DISPLAY").is_some()
+            && std::env::var_os("GTK_IM_MODULE").is_none()
+        {
+            std::env::set_var("GTK_IM_MODULE", "wayland");
+        }
     }
 
     noircut_lib::run()
