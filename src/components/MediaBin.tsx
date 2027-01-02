@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
-import { convertFileSrc } from '@tauri-apps/api/core';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { convertFileSrc, invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { FilmIcon, PlusIcon, UploadIcon } from './Icons';
 import {
@@ -423,6 +424,863 @@ function AssetThumbnail({
         <span className="mediabin-duration-badge">{badgeLabel}</span>
       )}
     </div>
+  );
+}
+
+interface WhisperModelSpec {
+  id: string;
+  label: string;
+  fileName: string;
+  description: string;
+  sizeBytes: number;
+  recommended: boolean;
+  url: string;
+}
+
+interface DownloadedWhisperModel {
+  id: string;
+  fileName: string;
+  path: string;
+  sizeBytes: number;
+}
+
+interface WhisperDownloadProgress {
+  modelId: string;
+  fileName: string;
+  status: 'starting' | 'downloading' | 'completed' | 'cancelled' | 'error';
+  downloadedBytes: number;
+  totalBytes: number | null;
+  progress: number;
+  message: string | null;
+}
+
+interface WhisperStatus {
+  available: boolean;
+  path: string | null;
+  binaryName: string | null;
+  modelsDir: string;
+  downloadedModels: DownloadedWhisperModel[];
+  catalog: WhisperModelSpec[];
+  activeDownloads: WhisperDownloadProgress[];
+}
+
+const WHISPER_PROGRESS_EVENT = 'whisper-download-progress';
+
+const FALLBACK_WHISPER_CATALOG: ReadonlyArray<WhisperModelSpec> = [
+  {
+    id: 'base',
+    label: '軽量',
+    fileName: 'ggml-base.bin',
+    description: '高速・省容量。動作確認や短い音声向け',
+    sizeBytes: 147_951_465,
+    recommended: false,
+    url: 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin',
+  },
+  {
+    id: 'small',
+    label: '標準・おすすめ',
+    fileName: 'ggml-small.bin',
+    description: '日本語の認識精度と速度のバランスが良好',
+    sizeBytes: 487_601_967,
+    recommended: true,
+    url: 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin',
+  },
+  {
+    id: 'medium',
+    label: '高精度',
+    fileName: 'ggml-medium.bin',
+    description: '高い日本語精度。容量・処理時間とも大きめ',
+    sizeBytes: 1_533_763_059,
+    recommended: false,
+    url: 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-medium.bin',
+  },
+];
+
+function formatModelBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) {
+    return '0 MB';
+  }
+  const gib = 1024 * 1024 * 1024;
+  const mib = 1024 * 1024;
+  if (bytes >= gib) {
+    return `${(bytes / gib).toFixed(2)} GB`;
+  }
+  return `${Math.max(1, Math.round(bytes / mib))} MB`;
+}
+
+function RefreshIcon({ size = 12 }: { size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.4}
+      strokeLinecap="square"
+      strokeLinejoin="miter"
+      aria-hidden="true"
+    >
+      <path d="M13 8A5 5 0 1 1 11.4 4.3" />
+      <path d="M11.6 2V4.7H8.9" />
+    </svg>
+  );
+}
+
+function WhisperSetupPanel() {
+  const [status, setStatus] = useState<WhisperStatus | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [selectedModelId, setSelectedModelId] = useState<string>('small');
+  const [downloads, setDownloads] = useState<Record<string, WhisperDownloadProgress>>({});
+  const [cancellingIds, setCancellingIds] = useState<Record<string, boolean>>({});
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<{ kind: 'error' | 'info'; message: string } | null>(
+    null,
+  );
+  const [tauriUnavailable, setTauriUnavailable] = useState(false);
+  const catalogRef = useRef<ReadonlyArray<WhisperModelSpec>>(FALLBACK_WHISPER_CATALOG);
+
+  const catalog = status?.catalog.length ? status.catalog : FALLBACK_WHISPER_CATALOG;
+
+  useEffect(() => {
+    catalogRef.current = catalog;
+  }, [catalog]);
+
+  const refreshStatus = useCallback(async (silent = false) => {
+    if (!silent) {
+      setLoading(true);
+    }
+    try {
+      const next = await invoke<WhisperStatus>('check_whisper_status');
+      setStatus(next);
+      setTauriUnavailable(false);
+      setDownloads((prev) => {
+        const merged: Record<string, WhisperDownloadProgress> = {};
+        for (const item of next.activeDownloads) {
+          merged[item.modelId] = item;
+        }
+        // Keep active entries already received from events in case status raced.
+        for (const [key, val] of Object.entries(prev)) {
+          if ((val.status === 'starting' || val.status === 'downloading') && !merged[key]) {
+            merged[key] = val;
+          }
+        }
+        return merged;
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (message.includes('__TAURI_INTERNALS__') || message.includes('undefined')) {
+        setTauriUnavailable(true);
+      } else {
+        setFeedback({
+          kind: 'error',
+          message: `状態の確認に失敗しました: ${message}`,
+        });
+      }
+    } finally {
+      if (!silent) {
+        setLoading(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshStatus(false);
+  }, [refreshStatus]);
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+
+    try {
+      listen<WhisperDownloadProgress>(WHISPER_PROGRESS_EVENT, (event) => {
+        if (disposed) return;
+        const payload = event.payload;
+        if (!payload?.modelId) return;
+
+        if (payload.status === 'starting' || payload.status === 'downloading') {
+          setDownloads((prev) => ({
+            ...prev,
+            [payload.modelId]: payload,
+          }));
+          return;
+        }
+
+        setDownloads((prev) => {
+          const next = { ...prev };
+          delete next[payload.modelId];
+          return next;
+        });
+        setCancellingIds((prev) => {
+          if (!prev[payload.modelId]) return prev;
+          const next = { ...prev };
+          delete next[payload.modelId];
+          return next;
+        });
+
+        const label =
+          catalogRef.current.find((item) => item.id === payload.modelId)?.label ??
+          payload.fileName;
+
+        if (payload.status === 'completed') {
+          setFeedback(null);
+          showToast(`${label}（${payload.fileName}）をダウンロードしました`, 'info');
+          void refreshStatus(true);
+        } else if (payload.status === 'cancelled') {
+          setFeedback({
+            kind: 'info',
+            message: payload.message ?? 'ダウンロードをキャンセルしました',
+          });
+        } else if (payload.status === 'error') {
+          setFeedback({
+            kind: 'error',
+            message: payload.message ?? 'モデルのダウンロードに失敗しました',
+          });
+        }
+      })
+        .then((fn) => {
+          if (disposed) {
+            fn();
+          } else {
+            unlisten = fn;
+          }
+        })
+        .catch(() => {
+          setTauriUnavailable(true);
+        });
+    } catch {
+      setTauriUnavailable(true);
+    }
+
+    return () => {
+      disposed = true;
+      if (unlisten) {
+        unlisten();
+      }
+    };
+  }, [refreshStatus]);
+
+  const downloadedMap = useMemo(() => {
+    const map = new Map<string, DownloadedWhisperModel>();
+    if (status) {
+      for (const model of status.downloadedModels) {
+        map.set(model.id, model);
+        map.set(model.fileName, model);
+      }
+    }
+    return map;
+  }, [status]);
+
+  const selectedModel =
+    catalog.find((item) => item.id === selectedModelId) ??
+    catalog.find((item) => item.recommended) ??
+    catalog[0];
+
+  const selectedDownloaded = selectedModel
+    ? downloadedMap.get(selectedModel.id) ?? downloadedMap.get(selectedModel.fileName)
+    : undefined;
+  const selectedProgress = selectedModel ? downloads[selectedModel.id] : undefined;
+  const isSelectedDownloading = Boolean(selectedProgress);
+  const isSelectedCancelling = Boolean(selectedModel && cancellingIds[selectedModel.id]);
+
+  const handleDownload = async (model: WhisperModelSpec) => {
+    setFeedback(null);
+    setConfirmDeleteId(null);
+    setDownloads((prev) => ({
+      ...prev,
+      [model.id]: {
+        modelId: model.id,
+        fileName: model.fileName,
+        status: 'starting',
+        downloadedBytes: 0,
+        totalBytes: model.sizeBytes,
+        progress: 0,
+        message: null,
+      },
+    }));
+
+    try {
+      await invoke<DownloadedWhisperModel>('download_whisper_model', {
+        modelId: model.id,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      setDownloads((prev) => {
+        if (!prev[model.id]) return prev;
+        const next = { ...prev };
+        delete next[model.id];
+        return next;
+      });
+      setCancellingIds((prev) => {
+        if (!prev[model.id]) return prev;
+        const next = { ...prev };
+        delete next[model.id];
+        return next;
+      });
+      if (message.includes('キャンセル')) {
+        setFeedback({ kind: 'info', message });
+      } else {
+        setFeedback({ kind: 'error', message });
+      }
+    }
+  };
+
+  const handleCancel = async (modelId: string) => {
+    setCancellingIds((prev) => ({ ...prev, [modelId]: true }));
+    try {
+      await invoke<boolean>('cancel_whisper_download', { modelId });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      setCancellingIds((prev) => {
+        const next = { ...prev };
+        delete next[modelId];
+        return next;
+      });
+      setFeedback({
+        kind: 'error',
+        message: `キャンセルに失敗しました: ${message}`,
+      });
+    }
+  };
+
+  const handleDelete = async (model: WhisperModelSpec) => {
+    setFeedback(null);
+    setDeletingId(model.id);
+    setConfirmDeleteId(null);
+    try {
+      await invoke<void>('delete_whisper_model', { modelId: model.id });
+      showToast(`${model.label}（${model.fileName}）を削除しました`, 'info');
+      await refreshStatus(true);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      setFeedback({
+        kind: 'error',
+        message: `削除に失敗しました: ${message}`,
+      });
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
+  return (
+    <section
+      aria-label="ローカル文字起こしセットアップ"
+      style={{
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 'var(--space-2)',
+        paddingTop: 'var(--space-2)',
+        borderTop: 'var(--border-subtle)',
+      }}
+    >
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 'var(--space-1)',
+        }}
+      >
+        <span
+          style={{
+            fontSize: 'var(--text-xs)',
+            fontWeight: 600,
+            color: 'var(--color-text-primary)',
+          }}
+        >
+          文字起こし（whisper.cpp）
+        </span>
+        <button
+          type="button"
+          className="icon-button"
+          id="btn-whisper-refresh"
+          title="環境を再確認"
+          aria-label="whisper.cpp 環境を再確認"
+          disabled={loading}
+          onClick={() => void refreshStatus(false)}
+          style={{ width: '20px', height: '20px' }}
+        >
+          <RefreshIcon size={11} />
+        </button>
+      </div>
+
+      {/* Binary status / subtle installation guide */}
+      <div
+        style={{
+          display: 'flex',
+          flexDirection: 'column',
+          gap: '3px',
+          padding: '6px 8px',
+          border: 'var(--border-subtle)',
+          borderRadius: 'var(--radius-md)',
+          backgroundColor: 'var(--color-bg)',
+        }}
+      >
+        {loading && !status ? (
+          <span
+            style={{
+              fontSize: '10px',
+              color: 'var(--color-text-secondary)',
+            }}
+          >
+            検出中...
+          </span>
+        ) : tauriUnavailable ? (
+          <span
+            style={{
+              fontSize: '10px',
+              color: 'var(--color-text-muted)',
+              lineHeight: 1.45,
+            }}
+          >
+            デスクトップアプリ実行時に whisper-cli を検出し、モデルを管理できます。
+          </span>
+        ) : status?.available ? (
+          <>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+              <span
+                aria-hidden="true"
+                style={{
+                  width: '6px',
+                  height: '6px',
+                  borderRadius: '50%',
+                  backgroundColor: 'var(--color-text-primary)',
+                  flexShrink: 0,
+                }}
+              />
+              <span
+                style={{
+                  fontSize: '10px',
+                  fontWeight: 500,
+                  color: 'var(--color-text-primary)',
+                }}
+              >
+                {status.binaryName ?? 'whisper-cli'} 検出済み
+              </span>
+            </div>
+            {status.path && (
+              <span
+                title={status.path}
+                style={{
+                  fontFamily: 'var(--font-mono)',
+                  fontSize: '9px',
+                  color: 'var(--color-text-muted)',
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                }}
+              >
+                {status.path}
+              </span>
+            )}
+          </>
+        ) : (
+          <>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+              <span
+                aria-hidden="true"
+                style={{
+                  width: '6px',
+                  height: '6px',
+                  borderRadius: '50%',
+                  border: '1px solid var(--color-text-muted)',
+                  flexShrink: 0,
+                }}
+              />
+              <span
+                style={{
+                  fontSize: '10px',
+                  fontWeight: 500,
+                  color: 'var(--color-text-secondary)',
+                }}
+              >
+                whisper-cli 未導入
+              </span>
+            </div>
+            <span
+              style={{
+                fontSize: '10px',
+                color: 'var(--color-text-muted)',
+                lineHeight: 1.45,
+              }}
+            >
+              文字起こし実行時は{' '}
+              <code
+                style={{
+                  fontFamily: 'var(--font-mono)',
+                  fontSize: '9px',
+                  color: 'var(--color-text-secondary)',
+                }}
+              >
+                brew install whisper-cpp
+              </code>{' '}
+              または whisper.cpp の{' '}
+              <code
+                style={{
+                  fontFamily: 'var(--font-mono)',
+                  fontSize: '9px',
+                  color: 'var(--color-text-secondary)',
+                }}
+              >
+                whisper-cli
+              </code>{' '}
+              を PATH に配置してください。
+            </span>
+          </>
+        )}
+      </div>
+
+      {/* Model catalog cards */}
+      <div
+        role="radiogroup"
+        aria-label="日本語対応 Whisper モデル"
+        style={{
+          display: 'flex',
+          flexDirection: 'column',
+          gap: '5px',
+        }}
+      >
+        <span
+          style={{
+            fontSize: '10px',
+            color: 'var(--color-text-secondary)',
+          }}
+        >
+          日本語対応モデル
+        </span>
+
+        {catalog.map((model) => {
+          const isSelected = selectedModel?.id === model.id;
+          const downloaded = downloadedMap.get(model.id) ?? downloadedMap.get(model.fileName);
+          const progress = downloads[model.id];
+          const pct = progress ? Math.round(Math.min(100, Math.max(0, progress.progress))) : 0;
+
+          return (
+            <button
+              key={model.id}
+              type="button"
+              role="radio"
+              aria-checked={isSelected}
+              id={`btn-whisper-model-${model.id}`}
+              onClick={() => {
+                setSelectedModelId(model.id);
+                setConfirmDeleteId(null);
+              }}
+              style={{
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '4px',
+                width: '100%',
+                padding: '7px 8px',
+                textAlign: 'left',
+                border: isSelected
+                  ? '1px solid var(--color-text-primary)'
+                  : 'var(--border-subtle)',
+                borderRadius: 'var(--radius-md)',
+                backgroundColor: isSelected
+                  ? 'var(--color-surface-active)'
+                  : 'var(--color-panel-elevated)',
+                cursor: 'pointer',
+                transition: 'background-color 120ms ease, border-color 120ms ease',
+              }}
+            >
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: '6px',
+                  width: '100%',
+                }}
+              >
+                <span
+                  style={{
+                    fontSize: 'var(--text-xs)',
+                    fontWeight: 600,
+                    color: 'var(--color-text-primary)',
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  {model.label}
+                </span>
+                {progress ? (
+                  <span
+                    style={{
+                      fontFamily: 'var(--font-mono)',
+                      fontSize: '9px',
+                      fontVariantNumeric: 'tabular-nums',
+                      color: 'var(--color-text-primary)',
+                      flexShrink: 0,
+                    }}
+                  >
+                    {pct}%
+                  </span>
+                ) : downloaded ? (
+                  <span
+                    style={{
+                      padding: '1px 4px',
+                      border: '1px solid var(--color-text-secondary)',
+                      borderRadius: 'var(--radius-xs)',
+                      fontSize: '9px',
+                      color: 'var(--color-text-primary)',
+                      flexShrink: 0,
+                    }}
+                  >
+                    導入済み
+                  </span>
+                ) : model.recommended ? (
+                  <span
+                    style={{
+                      padding: '1px 4px',
+                      border: 'var(--border-default)',
+                      borderRadius: 'var(--radius-xs)',
+                      fontSize: '9px',
+                      color: 'var(--color-text-secondary)',
+                      flexShrink: 0,
+                    }}
+                  >
+                    推奨
+                  </span>
+                ) : null}
+              </div>
+
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: '6px',
+                  width: '100%',
+                  fontFamily: 'var(--font-mono)',
+                  fontSize: '9px',
+                  fontVariantNumeric: 'tabular-nums',
+                  color: 'var(--color-text-secondary)',
+                }}
+              >
+                <span
+                  style={{
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  {model.fileName}
+                </span>
+                <span style={{ flexShrink: 0 }}>
+                  {formatModelBytes(downloaded ? downloaded.sizeBytes : model.sizeBytes)}
+                </span>
+              </div>
+
+              <span
+                style={{
+                  fontSize: '10px',
+                  color: 'var(--color-text-muted)',
+                  lineHeight: 1.35,
+                }}
+              >
+                {model.description}
+              </span>
+
+              {progress && (
+                <div
+                  style={{
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '3px',
+                    width: '100%',
+                    marginTop: '2px',
+                  }}
+                >
+                  <div
+                    role="progressbar"
+                    aria-label={`${model.label} ダウンロード進捗`}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={pct}
+                    style={{
+                      width: '100%',
+                      height: '4px',
+                      borderRadius: '2px',
+                      backgroundColor: 'var(--color-border)',
+                      overflow: 'hidden',
+                    }}
+                  >
+                    <div
+                      style={{
+                        width: `${pct}%`,
+                        height: '100%',
+                        backgroundColor: 'var(--color-text-primary)',
+                        transition: 'width 120ms linear',
+                      }}
+                    />
+                  </div>
+                  <div
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      fontFamily: 'var(--font-mono)',
+                      fontSize: '9px',
+                      fontVariantNumeric: 'tabular-nums',
+                      color: 'var(--color-text-secondary)',
+                    }}
+                  >
+                    <span>
+                      {progress.status === 'starting' ? '接続中...' : `ダウンロード中 ${pct}%`}
+                    </span>
+                    <span>
+                      {formatModelBytes(progress.downloadedBytes)} /{' '}
+                      {formatModelBytes(progress.totalBytes ?? model.sizeBytes)}
+                    </span>
+                  </div>
+                </div>
+              )}
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Selected model actions */}
+      {selectedModel && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+          {isSelectedDownloading ? (
+            <button
+              type="button"
+              className="ghost-button"
+              id="btn-whisper-cancel"
+              disabled={isSelectedCancelling}
+              onClick={() => void handleCancel(selectedModel.id)}
+              style={{
+                width: '100%',
+                justifyContent: 'center',
+                marginTop: 0,
+                borderRadius: 'var(--radius-md)',
+              }}
+            >
+              {isSelectedCancelling ? 'キャンセル中...' : 'ダウンロードをキャンセル'}
+            </button>
+          ) : selectedDownloaded ? (
+            confirmDeleteId === selectedModel.id ? (
+              <div style={{ display: 'flex', gap: '4px' }}>
+                <button
+                  type="button"
+                  className="ghost-button"
+                  id="btn-whisper-delete-confirm"
+                  disabled={deletingId === selectedModel.id}
+                  onClick={() => void handleDelete(selectedModel)}
+                  style={{
+                    flex: 1,
+                    justifyContent: 'center',
+                    marginTop: 0,
+                    borderRadius: 'var(--radius-md)',
+                    borderColor: 'var(--color-text-primary)',
+                  }}
+                >
+                  {deletingId === selectedModel.id ? '削除中...' : '削除を実行'}
+                </button>
+                <button
+                  type="button"
+                  className="ghost-button"
+                  onClick={() => setConfirmDeleteId(null)}
+                  disabled={deletingId === selectedModel.id}
+                  style={{
+                    marginTop: 0,
+                    borderRadius: 'var(--radius-md)',
+                  }}
+                >
+                  やめる
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                className="ghost-button"
+                id="btn-whisper-delete"
+                disabled={tauriUnavailable || deletingId !== null}
+                onClick={() => setConfirmDeleteId(selectedModel.id)}
+                style={{
+                  width: '100%',
+                  justifyContent: 'center',
+                  marginTop: 0,
+                  borderRadius: 'var(--radius-md)',
+                }}
+              >
+                {selectedModel.label}を削除
+              </button>
+            )
+          ) : (
+            <button
+              type="button"
+              className="mediabin-import-cta"
+              id="btn-whisper-download"
+              disabled={tauriUnavailable || loading}
+              onClick={() => void handleDownload(selectedModel)}
+              style={{ height: '30px', fontSize: 'var(--text-xs)' }}
+            >
+              <span>
+                ダウンロード（{formatModelBytes(selectedModel.sizeBytes)}）
+              </span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Error or cancellation notice */}
+      {feedback && (
+        <div
+          role={feedback.kind === 'error' ? 'alert' : 'status'}
+          style={{
+            display: 'flex',
+            alignItems: 'flex-start',
+            justifyContent: 'space-between',
+            gap: '6px',
+            padding: '6px 8px',
+            border:
+              feedback.kind === 'error'
+                ? '1px solid var(--color-text-secondary)'
+                : 'var(--border-subtle)',
+            borderRadius: 'var(--radius-sm)',
+            backgroundColor: 'var(--color-bg)',
+            color:
+              feedback.kind === 'error'
+                ? 'var(--color-text-primary)'
+                : 'var(--color-text-secondary)',
+            fontSize: '10px',
+            lineHeight: 1.4,
+          }}
+        >
+          <span style={{ wordBreak: 'break-word' }}>{feedback.message}</span>
+          <button
+            type="button"
+            className="icon-button"
+            aria-label="通知を閉じる"
+            onClick={() => setFeedback(null)}
+            style={{ width: '16px', height: '16px', flexShrink: 0, fontSize: '11px', lineHeight: 1 }}
+          >
+            ×
+          </button>
+        </div>
+      )}
+
+      {/* Model directory path */}
+      {status?.modelsDir && (
+        <span
+          title={status.modelsDir}
+          style={{
+            fontFamily: 'var(--font-mono)',
+            fontSize: '9px',
+            color: 'var(--color-text-muted)',
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+            whiteSpace: 'nowrap',
+          }}
+        >
+          保存先: {status.modelsDir}
+        </span>
+      )}
+    </section>
   );
 }
 
@@ -1075,13 +1933,7 @@ export function MediaBin() {
               <PlusIcon size={14} />
               <span>テキストで字幕を追加</span>
             </button>
-            <div className="mediabin-section-placeholder">
-              <CaptionRailIcon size={18} />
-              <p className="empty-heading">字幕（準備中）</p>
-              <p className="empty-hint">
-                自動字幕生成は今後対応予定です。現在はテキストクリップで字幕を作成できます。
-              </p>
-            </div>
+            <WhisperSetupPanel />
           </div>
         )}
 
