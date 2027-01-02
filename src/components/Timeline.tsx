@@ -15,6 +15,9 @@ import { convertFileSrc } from '@tauri-apps/api/core';
 import type { Clip, MediaAsset, Track, TrackKind } from '../types/project';
 import { getMediaState, useMediaStore } from '../store/mediaStore';
 import {
+  DEFAULT_IMAGE_DURATION_MS,
+  MIN_CLIP_DURATION_MS,
+  addMediaAssetToTimeline,
   addTextClip,
   addTrack,
   beginHistoryBatch,
@@ -27,6 +30,7 @@ import {
   duplicateSelectedClip,
   getTimelineContentEndMs,
   getTimelineState,
+  isTrackCompatibleWithMedia,
   moveClip,
   pasteClip,
   redo,
@@ -401,7 +405,7 @@ interface Palette {
 }
 
 type DragSession =
-  | { mode: 'scrub' }
+  | { mode: 'scrub'; pointerId?: number }
   | {
       mode: 'move';
       clipId: string;
@@ -409,11 +413,29 @@ type DragSession =
       currentTrackId: string;
       grabOffsetMs: number;
       durationMs: number;
+      pointerId?: number;
     }
   | {
       mode: 'trim-left' | 'trim-right';
       clipId: string;
+      pointerId?: number;
     };
+
+export interface MediaDragState {
+  asset: MediaAsset;
+  clientX: number;
+  clientY: number;
+}
+
+interface MediaDropPreview {
+  trackId: string | null;
+  trackIndex: number | null;
+  startMs: number;
+  durationMs: number;
+  label: string;
+  locked: boolean;
+  createsTrack: boolean;
+}
 
 function readPalette(): Palette {
   const styles = getComputedStyle(document.documentElement);
@@ -863,6 +885,7 @@ function drawTracks(
   snapGuideMs: number | null,
   palette: Palette,
   media: TimelineMediaContext,
+  mediaDropPreview: MediaDropPreview | null = null,
 ): void {
   const ctx = fitCanvas(canvas, width, height);
   if (!ctx) return;
@@ -1089,6 +1112,91 @@ function drawTracks(
     }
   }
 
+  // Subtle monochrome drop highlight when dragging media from Media Bin
+  if (mediaDropPreview) {
+    const gx = (mediaDropPreview.startMs / 1000) * pxPerSec - scrollLeft;
+    const gw = Math.max(4, (mediaDropPreview.durationMs / 1000) * pxPerSec);
+    const hasTrackRow =
+      mediaDropPreview.trackIndex !== null &&
+      mediaDropPreview.trackIndex >= 0 &&
+      mediaDropPreview.trackIndex < tracks.length;
+    const rowTop = hasTrackRow
+      ? mediaDropPreview.trackIndex! * rowHeight - scrollTop
+      : Math.max(0, Math.min(tracks.length * rowHeight - scrollTop, height - rowHeight));
+
+    if (rowTop + rowHeight >= 0 && rowTop <= height) {
+      ctx.save();
+      ctx.fillStyle = mediaDropPreview.locked
+        ? 'rgba(255, 255, 255, 0.025)'
+        : 'rgba(255, 255, 255, 0.06)';
+      ctx.fillRect(0, rowTop, width, rowHeight);
+
+      if (!mediaDropPreview.locked) {
+        ctx.strokeStyle = 'rgba(245, 245, 245, 0.22)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(0, Math.floor(rowTop) + 0.5);
+        ctx.lineTo(width, Math.floor(rowTop) + 0.5);
+        ctx.moveTo(0, Math.floor(rowTop + rowHeight) - 0.5);
+        ctx.lineTo(width, Math.floor(rowTop + rowHeight) - 0.5);
+        ctx.stroke();
+      }
+
+      const gy = rowTop + CLIP_VERTICAL_PADDING;
+      const gh = Math.max(8, rowHeight - CLIP_VERTICAL_PADDING * 2);
+      ctx.fillStyle = mediaDropPreview.locked
+        ? 'rgba(255, 255, 255, 0.03)'
+        : 'rgba(245, 245, 245, 0.12)';
+      ctx.fillRect(gx, gy, gw, gh);
+
+      ctx.strokeStyle = mediaDropPreview.locked
+        ? 'rgba(245, 245, 245, 0.35)'
+        : 'rgba(245, 245, 245, 0.72)';
+      ctx.lineWidth = 1;
+      ctx.setLineDash([4, 3]);
+      ctx.strokeRect(
+        Math.floor(gx) + 0.5,
+        Math.floor(gy) + 0.5,
+        Math.max(1, Math.round(gw) - 1),
+        Math.max(1, Math.round(gh) - 1),
+      );
+      ctx.setLineDash([]);
+
+      if (gw >= 28) {
+        ctx.beginPath();
+        ctx.rect(gx + 6, gy, Math.max(0, gw - 12), gh);
+        ctx.clip();
+        ctx.fillStyle = mediaDropPreview.locked
+          ? 'rgba(245, 245, 245, 0.45)'
+          : 'rgba(245, 245, 245, 0.85)';
+        ctx.font = `500 11px ${palette.fontSans}`;
+        ctx.textBaseline = 'middle';
+        ctx.textAlign = 'left';
+        ctx.fillText(
+          mediaDropPreview.createsTrack
+            ? `+ ${mediaDropPreview.label}`
+            : mediaDropPreview.label,
+          gx + 6,
+          gy + gh / 2,
+        );
+      }
+      ctx.restore();
+    }
+
+    const tx = Math.floor(gx) + 0.5;
+    if (tx >= -1 && tx <= width + 1) {
+      ctx.save();
+      ctx.strokeStyle = 'rgba(245, 245, 245, 0.42)';
+      ctx.lineWidth = 1;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(tx, 0);
+      ctx.lineTo(tx, height);
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
   // Snap guide line during move/trim
   if (snapGuideMs !== null) {
     const sx = Math.floor((snapGuideMs / 1000) * pxPerSec - scrollLeft) + 0.5;
@@ -1119,9 +1227,19 @@ function drawTracks(
 
 export interface TimelineProps {
   radialOpen?: boolean;
+  mediaDrag?: MediaDragState | null;
+  onRegisterMediaDrop?: (
+    handler:
+      | ((asset: MediaAsset, clientX: number, clientY: number) => boolean)
+      | null,
+  ) => void;
 }
 
-export function Timeline({ radialOpen = false }: TimelineProps = {}) {
+export function Timeline({
+  radialOpen = false,
+  mediaDrag = null,
+  onRegisterMediaDrop,
+}: TimelineProps = {}) {
   const {
     tracks,
     selectedTrackId,
@@ -1164,9 +1282,141 @@ export function Timeline({ radialOpen = false }: TimelineProps = {}) {
   const scrollPosRef = useRef({ left: 0, top: 0 });
   const dragRef = useRef<DragSession | null>(null);
   const snapGuideMsRef = useRef<number | null>(null);
+  const mediaDropPreviewRef = useRef<MediaDropPreview | null>(null);
+  const bodyDragStyleRef = useRef<{
+    cursor: string;
+    userSelect: string;
+  } | null>(null);
   const rafRef = useRef<number | null>(null);
   const thumbnailImagesRef = useRef<Map<string, ThumbnailCacheEntry>>(new Map());
   const requestThumbnailRef = useRef<(thumbnailPath: string) => void>(() => {});
+
+  const applyBodyDragStyle = useCallback((cursor: string) => {
+    if (!bodyDragStyleRef.current) {
+      bodyDragStyleRef.current = {
+        cursor: document.body.style.cursor,
+        userSelect: document.body.style.userSelect,
+      };
+    }
+    document.body.style.cursor = cursor;
+    document.body.style.userSelect = 'none';
+  }, []);
+
+  const restoreBodyDragStyle = useCallback(() => {
+    const saved = bodyDragStyleRef.current;
+    if (!saved) return;
+    bodyDragStyleRef.current = null;
+    document.body.style.cursor = saved.cursor;
+    document.body.style.userSelect = saved.userSelect;
+  }, []);
+
+  const releaseCanvasPointerCapture = useCallback((pointerId?: number) => {
+    if (pointerId === undefined) return;
+    const canvas = tracksCanvasRef.current;
+    if (!canvas) return;
+    try {
+      if (canvas.hasPointerCapture?.(pointerId)) {
+        canvas.releasePointerCapture(pointerId);
+      }
+    } catch {
+      // Ignore if pointer capture is unavailable or already released.
+    }
+  }, []);
+
+  const resolveMediaDrop = useCallback(
+    (
+      asset: MediaAsset,
+      clientX: number,
+      clientY: number,
+    ): MediaDropPreview | null => {
+      const tracksCanvas = tracksCanvasRef.current;
+      if (!tracksCanvas) return null;
+
+      const rect = tracksCanvas.getBoundingClientRect();
+      if (
+        rect.width <= 0 ||
+        rect.height <= 0 ||
+        clientX < rect.left ||
+        clientX > rect.right ||
+        clientY < rect.top ||
+        clientY > rect.bottom
+      ) {
+        return null;
+      }
+
+      const current = getTimelineState();
+      const currentPxPerSec = BASE_PX_PER_SECOND * current.zoom;
+      const currentRowHeight =
+        paletteRef.current?.trackRowHeight ?? DEFAULT_TRACK_ROW_HEIGHT;
+      const { left, top } = scrollPosRef.current;
+
+      const canvasX = clientX - rect.left;
+      const canvasY = clientY - rect.top;
+      const rawTimeMs = Math.max(
+        0,
+        ((canvasX + left) / currentPxPerSec) * 1000,
+      );
+
+      let startMs = rawTimeMs;
+      if (current.snapEnabled) {
+        const thresholdMs = (SNAP_THRESHOLD_PX / currentPxPerSec) * 1000;
+        const targets = collectSnapTargets(
+          current.tracks,
+          current.playheadMs,
+          '',
+        );
+        startMs = snapEdge(rawTimeMs, targets, thresholdMs).snappedMs;
+      }
+      startMs = Math.max(0, Math.round(startMs));
+
+      const trackIndex = Math.floor((canvasY + top) / currentRowHeight);
+      let targetTrack: Track | undefined;
+
+      if (trackIndex >= 0 && trackIndex < current.tracks.length) {
+        const hovered = current.tracks[trackIndex];
+        if (isTrackCompatibleWithMedia(hovered.kind, asset.kind)) {
+          targetTrack = hovered;
+        }
+      }
+
+      if (!targetTrack && current.selectedTrackId) {
+        const selected = current.tracks.find(
+          (t) => t.id === current.selectedTrackId,
+        );
+        if (selected && isTrackCompatibleWithMedia(selected.kind, asset.kind)) {
+          targetTrack = selected;
+        }
+      }
+
+      if (!targetTrack) {
+        targetTrack = current.tracks.find((t) =>
+          isTrackCompatibleWithMedia(t.kind, asset.kind),
+        );
+      }
+
+      const resolvedTrackIndex = targetTrack
+        ? current.tracks.findIndex((t) => t.id === targetTrack!.id)
+        : null;
+      const rawDuration =
+        asset.kind === 'image' ||
+        !Number.isFinite(asset.durationMs) ||
+        asset.durationMs <= 0
+          ? DEFAULT_IMAGE_DURATION_MS
+          : Math.round(asset.durationMs);
+      const durationMs = Math.max(MIN_CLIP_DURATION_MS, rawDuration);
+
+      return {
+        trackId: targetTrack?.id ?? null,
+        trackIndex: resolvedTrackIndex,
+        startMs,
+        durationMs,
+        label: asset.name,
+        locked: targetTrack?.locked ?? false,
+        createsTrack: targetTrack === undefined,
+      };
+    },
+    [],
+  );
 
   const selectedClipTrack = useMemo(() => {
     if (!selectedClipId) return null;
@@ -1240,6 +1490,7 @@ export function Timeline({ radialOpen = false }: TimelineProps = {}) {
           onRequestThumbnail: (thumbnailPath) =>
             requestThumbnailRef.current(thumbnailPath),
         },
+        mediaDropPreviewRef.current,
       );
     }
   }, []);
@@ -1319,14 +1570,62 @@ export function Timeline({ radialOpen = false }: TimelineProps = {}) {
     return () => observer.disconnect();
   }, [scheduleDraw]);
 
-  // Cleanup pending animation frame
+  // Cleanup pending animation frame and any active body drag style
   useEffect(() => {
     return () => {
       if (rafRef.current !== null) {
         window.cancelAnimationFrame(rafRef.current);
       }
+      restoreBodyDragStyle();
     };
-  }, []);
+  }, [restoreBodyDragStyle]);
+
+  // Keep media drop highlight synced while dragging from Media Bin
+  useEffect(() => {
+    const nextPreview = mediaDrag
+      ? resolveMediaDrop(mediaDrag.asset, mediaDrag.clientX, mediaDrag.clientY)
+      : null;
+    mediaDropPreviewRef.current = nextPreview;
+    scheduleDraw();
+  }, [
+    mediaDrag,
+    tracks,
+    selectedTrackId,
+    playheadMs,
+    zoom,
+    snapEnabled,
+    viewport.width,
+    viewport.height,
+    resolveMediaDrop,
+    scheduleDraw,
+  ]);
+
+  // Register imperative drop handler so App pointerup places clips without races
+  useEffect(() => {
+    if (!onRegisterMediaDrop) return;
+    const handleMediaDrop = (
+      asset: MediaAsset,
+      clientX: number,
+      clientY: number,
+    ): boolean => {
+      const resolved = resolveMediaDrop(asset, clientX, clientY);
+      mediaDropPreviewRef.current = null;
+      if (!resolved) {
+        scheduleDraw();
+        return false;
+      }
+      const placed = addMediaAssetToTimeline(asset, {
+        ...(resolved.trackId ? { trackId: resolved.trackId } : {}),
+        startMs: resolved.startMs,
+      });
+      scheduleDraw();
+      return placed !== null;
+    };
+    onRegisterMediaDrop(handleMediaDrop);
+    return () => {
+      onRegisterMediaDrop(null);
+    };
+  }, [onRegisterMediaDrop, resolveMediaDrop, scheduleDraw]);
 
   const updateAddMenuPosition = useCallback(() => {
     const buttonEl = addButtonRef.current;
@@ -1454,6 +1753,8 @@ export function Timeline({ radialOpen = false }: TimelineProps = {}) {
     if (drag) {
       dragRef.current = null;
       snapGuideMsRef.current = null;
+      releaseCanvasPointerCapture(drag.pointerId);
+      restoreBodyDragStyle();
       if (
         drag.mode === 'move' ||
         drag.mode === 'trim-left' ||
@@ -1464,7 +1765,7 @@ export function Timeline({ radialOpen = false }: TimelineProps = {}) {
       setCursorStyle(getTimelineState().tool === 'split' ? 'crosshair' : 'default');
       scheduleDraw();
     }
-  }, [radialOpen, scheduleDraw]);
+  }, [radialOpen, releaseCanvasPointerCapture, restoreBodyDragStyle, scheduleDraw]);
 
   // Global editing shortcuts (disabled while typing in inputs or dialogs are open)
   useEffect(() => {
@@ -1478,8 +1779,11 @@ export function Timeline({ radialOpen = false }: TimelineProps = {}) {
       if ((e.ctrlKey || e.metaKey) && !e.altKey) {
         if (keyLower === 'z' && !e.shiftKey) {
           e.preventDefault();
+          const active = dragRef.current;
           dragRef.current = null;
           snapGuideMsRef.current = null;
+          releaseCanvasPointerCapture(active?.pointerId);
+          restoreBodyDragStyle();
           setContextMenu(null);
           setCursorStyle(
             getTimelineState().tool === 'split' ? 'crosshair' : 'default',
@@ -1489,8 +1793,11 @@ export function Timeline({ radialOpen = false }: TimelineProps = {}) {
         }
         if ((keyLower === 'z' && e.shiftKey) || (keyLower === 'y' && !e.shiftKey)) {
           e.preventDefault();
+          const active = dragRef.current;
           dragRef.current = null;
           snapGuideMsRef.current = null;
+          releaseCanvasPointerCapture(active?.pointerId);
+          restoreBodyDragStyle();
           setContextMenu(null);
           setCursorStyle(
             getTimelineState().tool === 'split' ? 'crosshair' : 'default',
@@ -1572,13 +1879,17 @@ export function Timeline({ radialOpen = false }: TimelineProps = {}) {
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, []);
+  }, [releaseCanvasPointerCapture, restoreBodyDragStyle]);
 
   // Window pointermove/pointerup for smooth drag/trim/scrub
   useEffect(() => {
     const handleWindowPointerMove = (e: PointerEvent) => {
       const drag = dragRef.current;
       if (!drag) return;
+      if (drag.pointerId !== undefined && e.pointerId !== drag.pointerId) return;
+      if (e.cancelable) {
+        e.preventDefault();
+      }
 
       const tracksCanvas = tracksCanvasRef.current;
       if (!tracksCanvas) return;
@@ -1641,6 +1952,7 @@ export function Timeline({ radialOpen = false }: TimelineProps = {}) {
       }
 
       // Trim left or right
+      setCursorStyle('ew-resize');
       let finalEdgeMs = timeMs;
       let guideMs: number | null = null;
 
@@ -1664,11 +1976,16 @@ export function Timeline({ radialOpen = false }: TimelineProps = {}) {
       scheduleDraw();
     };
 
-    const handleWindowPointerUp = () => {
-      if (!dragRef.current) return;
-      const mode = dragRef.current.mode;
+    const handleWindowPointerUp = (e: PointerEvent) => {
+      const drag = dragRef.current;
+      if (!drag) return;
+      if (drag.pointerId !== undefined && e.pointerId !== drag.pointerId) return;
+      const mode = drag.mode;
+      const pointerId = drag.pointerId;
       dragRef.current = null;
       snapGuideMsRef.current = null;
+      releaseCanvasPointerCapture(pointerId);
+      restoreBodyDragStyle();
       if (mode === 'move' || mode === 'trim-left' || mode === 'trim-right') {
         commitHistoryBatch();
       }
@@ -1684,7 +2001,7 @@ export function Timeline({ radialOpen = false }: TimelineProps = {}) {
       window.removeEventListener('pointerup', handleWindowPointerUp);
       window.removeEventListener('pointercancel', handleWindowPointerUp);
     };
-  }, [scheduleDraw]);
+  }, [releaseCanvasPointerCapture, restoreBodyDragStyle, scheduleDraw]);
 
   const handleScroll = () => {
     const scrollEl = scrollRef.current;
@@ -1695,6 +2012,13 @@ export function Timeline({ radialOpen = false }: TimelineProps = {}) {
     };
     if (trackHeadersScrollRef.current) {
       trackHeadersScrollRef.current.scrollTop = scrollEl.scrollTop;
+    }
+    if (mediaDrag) {
+      mediaDropPreviewRef.current = resolveMediaDrop(
+        mediaDrag.asset,
+        mediaDrag.clientX,
+        mediaDrag.clientY,
+      );
     }
     setContextMenu(null);
     scheduleDraw();
@@ -1716,6 +2040,7 @@ export function Timeline({ radialOpen = false }: TimelineProps = {}) {
 
   const handleRulerPointerDown = (e: ReactPointerEvent<HTMLCanvasElement>) => {
     if (e.button !== 0) return;
+    e.preventDefault();
     const rulerCanvas = rulerCanvasRef.current;
     if (!rulerCanvas) return;
     setContextMenu(null);
@@ -1728,7 +2053,8 @@ export function Timeline({ radialOpen = false }: TimelineProps = {}) {
         1000,
     );
     setPlayheadMs(timeMs);
-    dragRef.current = { mode: 'scrub' };
+    dragRef.current = { mode: 'scrub', pointerId: e.pointerId };
+    applyBodyDragStyle('ew-resize');
     scheduleDraw();
   };
 
@@ -1781,6 +2107,7 @@ export function Timeline({ radialOpen = false }: TimelineProps = {}) {
 
   const handleTracksPointerDown = (e: ReactPointerEvent<HTMLCanvasElement>) => {
     if (e.button !== 0) return;
+    e.preventDefault();
     const canvas = tracksCanvasRef.current;
     if (!canvas) return;
 
@@ -1822,13 +2149,28 @@ export function Timeline({ radialOpen = false }: TimelineProps = {}) {
       if (hit.track.locked) return;
 
       beginHistoryBatch();
+      try {
+        canvas.setPointerCapture?.(e.pointerId);
+      } catch {
+        // Ignore if pointer capture is unavailable.
+      }
 
       if (hit.zone === 'left') {
-        dragRef.current = { mode: 'trim-left', clipId: hit.clip.id };
+        dragRef.current = {
+          mode: 'trim-left',
+          clipId: hit.clip.id,
+          pointerId: e.pointerId,
+        };
         setCursorStyle('ew-resize');
+        applyBodyDragStyle('ew-resize');
       } else if (hit.zone === 'right') {
-        dragRef.current = { mode: 'trim-right', clipId: hit.clip.id };
+        dragRef.current = {
+          mode: 'trim-right',
+          clipId: hit.clip.id,
+          pointerId: e.pointerId,
+        };
         setCursorStyle('ew-resize');
+        applyBodyDragStyle('ew-resize');
       } else {
         dragRef.current = {
           mode: 'move',
@@ -1837,8 +2179,10 @@ export function Timeline({ radialOpen = false }: TimelineProps = {}) {
           currentTrackId: hit.track.id,
           grabOffsetMs: hit.timeMs - hit.clip.startMs,
           durationMs: hit.clip.durationMs,
+          pointerId: e.pointerId,
         };
         setCursorStyle('grabbing');
+        applyBodyDragStyle('grabbing');
       }
       return;
     }
@@ -1848,7 +2192,8 @@ export function Timeline({ radialOpen = false }: TimelineProps = {}) {
       selectTrack(hit.track.id);
     }
     setPlayheadMs(hit.timeMs);
-    dragRef.current = { mode: 'scrub' };
+    dragRef.current = { mode: 'scrub', pointerId: e.pointerId };
+    applyBodyDragStyle('ew-resize');
   };
 
   const handleTracksContextMenu = (e: ReactMouseEvent<HTMLCanvasElement>) => {
@@ -2421,12 +2766,16 @@ export function Timeline({ radialOpen = false }: TimelineProps = {}) {
             <canvas
               ref={rulerCanvasRef}
               aria-label="Timeline ruler"
+              draggable={false}
+              onDragStart={(e) => e.preventDefault()}
               onPointerDown={handleRulerPointerDown}
               style={{
                 display: 'block',
                 width: '100%',
                 height: '100%',
                 cursor: 'ew-resize',
+                userSelect: 'none',
+                touchAction: 'none',
               }}
             />
           </div>
@@ -2459,6 +2808,8 @@ export function Timeline({ radialOpen = false }: TimelineProps = {}) {
                   className="timeline-canvas"
                   id="timeline-canvas"
                   aria-label="Timeline canvas"
+                  draggable={false}
+                  onDragStart={(e) => e.preventDefault()}
                   onPointerMove={handleTracksPointerMove}
                   onPointerDown={handleTracksPointerDown}
                   onContextMenu={handleTracksContextMenu}
@@ -2473,6 +2824,8 @@ export function Timeline({ radialOpen = false }: TimelineProps = {}) {
                     width: `${viewport.width}px`,
                     height: `${viewport.height}px`,
                     cursor: cursorStyle,
+                    userSelect: 'none',
+                    touchAction: 'none',
                   }}
                 />
               </div>
@@ -2490,7 +2843,7 @@ export function Timeline({ radialOpen = false }: TimelineProps = {}) {
               >
                 {tracks.length === 0
                   ? '「＋ トラック追加」でトラックを作成'
-                  : 'Media Binからダブルクリックまたは＋ボタンで配置'}
+                  : 'Media Binからドラッグ、ダブルクリック、または＋ボタンで配置'}
               </div>
             )}
           </div>
