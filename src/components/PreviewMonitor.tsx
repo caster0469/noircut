@@ -605,11 +605,14 @@ export function PreviewMonitor({
 
   const safeFps = Number.isFinite(fps) && fps > 0 ? fps : 30;
   const computedResolutionLabel = resolutionLabel ?? `${width} × ${height} · ${safeFps}fps`;
-  const displayedCurrentTc = currentTimecode ?? formatTimecode(playheadMs, safeFps);
-  const displayedTotalTc = totalTimecode ?? formatTimecode(totalDurationMs, safeFps);
-
   const clampedPlayheadMs =
-    totalDurationMs > 0 ? Math.min(playheadMs, totalDurationMs) : 0;
+    totalDurationMs > 0
+      ? Math.min(totalDurationMs, Math.max(0, playheadMs))
+      : 0;
+  const displayedCurrentTc =
+    currentTimecode ?? formatTimecode(clampedPlayheadMs, safeFps);
+  const displayedTotalTc =
+    totalTimecode ?? formatTimecode(totalDurationMs, safeFps);
   const progressPct =
     totalDurationMs > 0 ? (clampedPlayheadMs / totalDurationMs) * 100 : 0;
 
@@ -790,24 +793,30 @@ export function PreviewMonitor({
       const nextFrame = Math.max(0, frameIndex + direction);
       const nextMs = Math.round((nextFrame * 1000) / safeFps);
       const limit = totalDurationRef.current;
-      setPlayheadMs(limit > 0 ? Math.min(limit, nextMs) : nextMs);
+      setPlayheadMs(limit > 0 ? Math.min(limit, nextMs) : 0);
     },
     [safeFps],
   );
 
   // Global Space shortcut for Play / Pause.
   useEffect(() => {
+    const isEditable = (el: HTMLElement | null) =>
+      Boolean(
+        el &&
+          (el.tagName === 'INPUT' ||
+            el.tagName === 'TEXTAREA' ||
+            el.tagName === 'SELECT' ||
+            el.isContentEditable),
+      );
+
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.code !== 'Space' && e.key !== ' ') return;
       if (e.ctrlKey || e.metaKey || e.altKey) return;
 
-      const target = e.target as HTMLElement | null;
       if (
-        target &&
-        (target.tagName === 'INPUT' ||
-          target.tagName === 'TEXTAREA' ||
-          target.tagName === 'SELECT' ||
-          target.isContentEditable)
+        isEditable(e.target as HTMLElement | null) ||
+        isEditable(document.activeElement as HTMLElement | null)
       ) {
         return;
       }
@@ -856,6 +865,7 @@ export function PreviewMonitor({
   };
 
   const handleSeekKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (e.key === 'ArrowLeft') {
       e.preventDefault();
       handleStepFrame(-1);

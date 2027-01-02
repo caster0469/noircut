@@ -341,6 +341,10 @@ function isEditableTarget(target: EventTarget | null): boolean {
   );
 }
 
+function isImeComposing(e: KeyboardEvent): boolean {
+  return e.isComposing || e.keyCode === 229;
+}
+
 const BASE_PX_PER_SECOND = 60;
 const DEFAULT_TRACK_ROW_HEIGHT = 40;
 const DEFAULT_RULER_HEIGHT = 26;
@@ -1687,6 +1691,7 @@ export function Timeline({
     };
 
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (isImeComposing(e)) return;
       if (e.key !== 'Escape') return;
       e.preventDefault();
       e.stopPropagation();
@@ -1771,7 +1776,8 @@ export function Timeline({
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;
-      if (isEditableTarget(e.target)) return;
+      if (isImeComposing(e)) return;
+      if (isEditableTarget(e.target) || isEditableTarget(document.activeElement)) return;
       if (document.querySelector('[role="dialog"]')) return;
 
       const keyLower = e.key.toLowerCase();

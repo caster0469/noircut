@@ -273,9 +273,16 @@ function recordHistoryIfUnbatched(): void {
   pushHistory(captureSnapshot());
 }
 
+function clampPlayheadToTracks(ms: number, tracks: Track[]): number {
+  if (!Number.isFinite(ms)) return 0;
+  const totalMs = getTotalClipDurationMs(tracks);
+  return Math.min(totalMs, Math.max(0, Math.round(ms)));
+}
+
 function emit(next: TimelineStoreState): void {
   state = {
     ...next,
+    playheadMs: clampPlayheadToTracks(next.playheadMs, next.tracks),
     canUndo: past.length > 0,
     canRedo: future.length > 0,
     hasClipboardClip: clipboardClip !== null,
@@ -476,8 +483,7 @@ export function stepPlayheadFrames(
   const frameIndex = Math.round((curMs / 1000) * safeFps);
   const nextFrame = Math.max(0, frameIndex + direction);
   const nextMs = Math.round((nextFrame * 1000) / safeFps);
-  const limit = getTotalClipDurationMs(state.tracks);
-  setPlayheadMs(limit > 0 ? Math.min(limit, nextMs) : nextMs);
+  setPlayheadMs(nextMs);
 }
 
 export function beginHistoryBatch(): void {
@@ -671,7 +677,7 @@ export function selectClip(clipId: string | null): void {
 
 export function setPlayheadMs(ms: number): void {
   if (!Number.isFinite(ms)) return;
-  const clamped = Math.max(0, Math.round(ms));
+  const clamped = clampPlayheadToTracks(ms, state.tracks);
   if (state.playheadMs === clamped) return;
   emit({ ...state, playheadMs: clamped });
 }
@@ -1741,7 +1747,7 @@ export function restoreTimeline(
   const restoredTracks = reindexTracks(cloneTracks(tracks));
   const nextPlayheadMs =
     options?.playheadMs !== undefined && Number.isFinite(options.playheadMs)
-      ? Math.max(0, Math.round(options.playheadMs))
+      ? clampPlayheadToTracks(options.playheadMs, restoredTracks)
       : 0;
 
   emit({

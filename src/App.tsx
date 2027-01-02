@@ -65,6 +65,10 @@ function isEditableTarget(target: EventTarget | null): boolean {
   );
 }
 
+function isImeComposing(e: KeyboardEvent): boolean {
+  return e.isComposing || e.keyCode === 229;
+}
+
 function findSelectedClipLocation(
   tracks: ReturnType<typeof useTimelineStore>['tracks'],
   selectedClipId: string | null,
@@ -241,6 +245,8 @@ export function App() {
     };
 
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (isImeComposing(e)) return;
+
       if (e.key === 'Escape' && pendingMediaDragRef.current?.active) {
         e.preventDefault();
         e.stopPropagation();
@@ -296,6 +302,7 @@ export function App() {
     };
 
     const handleKeyUp = (e: KeyboardEvent) => {
+      if (isImeComposing(e)) return;
       if (e.key !== 'Tab') return;
       suppressedUntilTabUpRef.current = false;
 

@@ -22,6 +22,8 @@ import {
   commitHistoryBatch,
   computeSilenceCutPreview,
   cutSilenceIntervals,
+  getTimelineState,
+  setPlayheadMs,
   updateClip,
   useTimelineStore,
   type SilenceInterval,
@@ -92,6 +94,16 @@ function findSelectedClip(
     if (clip) return { track, clip };
   }
   return null;
+}
+
+function ensurePlayheadInsideClip(clipId: string, fallbackClip: Clip): void {
+  const { tracks, playheadMs } = getTimelineState();
+  const target = findSelectedClip(tracks, clipId)?.clip ?? fallbackClip;
+  const clipStart = target.startMs;
+  const clipEnd = target.startMs + target.durationMs;
+  if (playheadMs < clipStart || playheadMs >= clipEnd) {
+    setPlayheadMs(clipStart);
+  }
 }
 
 function getClipKindLabel(clip: Clip, asset?: MediaAsset): string {
@@ -417,6 +429,7 @@ function SliderNumberField({
               endBatch();
             }}
             onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
               if (e.key === 'Enter') {
                 e.currentTarget.blur();
               } else if (e.key === 'Escape') {
@@ -576,6 +589,7 @@ function CompactNumberField({
           endBatch();
         }}
         onKeyDown={(e) => {
+          if (e.nativeEvent.isComposing || e.keyCode === 229) return;
           if (e.key === 'Enter') {
             e.currentTarget.blur();
           } else if (e.key === 'Escape') {
@@ -1011,12 +1025,18 @@ export function Inspector() {
                     value={clip.textContent ?? ''}
                     placeholder="テロップを入力"
                     onFocus={() => {
-                      if (!disabled && !textBatchRef.current) {
-                        textBatchRef.current = true;
-                        beginHistoryBatch();
+                      if (!disabled) {
+                        ensurePlayheadInsideClip(clip.id, clip);
+                        if (!textBatchRef.current) {
+                          textBatchRef.current = true;
+                          beginHistoryBatch();
+                        }
                       }
                     }}
                     onChange={(e) => {
+                      if (!disabled) {
+                        ensurePlayheadInsideClip(clip.id, clip);
+                      }
                       updateClip(clip.id, { textContent: e.target.value });
                     }}
                     onBlur={() => {
