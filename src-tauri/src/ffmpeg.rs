@@ -1280,11 +1280,11 @@ fn build_ffmpeg_export_args(
 
                             let prefix = if speed_changed {
                                 format!(
-                                    "[{in_idx}:v]trim=start=0:duration={src_dur_s},setpts=(PTS-STARTPTS)/{rate:.4},fps={fps_str},trim=start=0:duration={seg_dur_s},setpts=PTS-STARTPTS"
+                                    "[{in_idx}:v]setpts=PTS-STARTPTS,trim=start=0:duration={src_dur_s},setpts=(PTS-STARTPTS)/{rate:.4},fps={fps_str},trim=start=0:duration={seg_dur_s},setpts=PTS-STARTPTS"
                                 )
                             } else {
                                 format!(
-                                    "[{in_idx}:v]trim=start=0:duration={seg_dur_s},setpts=PTS-STARTPTS"
+                                    "[{in_idx}:v]setpts=PTS-STARTPTS,trim=start=0:duration={seg_dur_s},setpts=PTS-STARTPTS"
                                 )
                             };
 
@@ -1468,7 +1468,7 @@ fn build_ffmpeg_export_args(
         };
 
         let mut chain = format!(
-            "[{in_idx}:a]atrim=start=0:duration={src_dur_s},asetpts=PTS-STARTPTS"
+            "[{in_idx}:a]asetpts=PTS-STARTPTS,atrim=start=0:duration={src_dur_s},asetpts=PTS-STARTPTS"
         );
         if speed_changed {
             for atempo in build_atempo_filters(rate) {

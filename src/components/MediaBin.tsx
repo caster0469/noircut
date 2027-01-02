@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { convertFileSrc, invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
+import { open } from '@tauri-apps/plugin-dialog';
 import { FilmIcon, PlusIcon, UploadIcon } from './Icons';
 import {
   dismissToast,
@@ -17,6 +18,16 @@ import type { MediaAsset, MediaKind } from '../types/project';
 type ViewMode = 'grid' | 'list';
 type SortMode = 'added' | 'name-asc' | 'name-desc' | 'duration-desc' | 'kind';
 type RailTab = 'media' | 'text' | 'audio' | 'caption' | 'scene3d';
+
+const IMAGE_EXTENSIONS = [
+  'png', 'jpg', 'jpeg', 'webp', 'bmp', 'gif', 'tif', 'tiff', 'avif', 'heic', 'heif',
+];
+const VIDEO_EXTENSIONS = [
+  'mp4', 'mov', 'mkv', 'webm', 'avi', 'm4v', 'mts', 'm2ts', 'wmv', 'flv', 'ogv', 'mpg', 'mpeg',
+];
+const AUDIO_EXTENSIONS = [
+  'mp3', 'wav', 'flac', 'aac', 'm4a', 'ogg', 'opus', 'wma', 'aiff', 'aif',
+];
 
 const KIND_SORT_ORDER: Record<MediaKind, number> = {
   video: 0,
@@ -1368,12 +1379,42 @@ export function MediaBin() {
     };
   }, []);
 
-  const handleImportClick = () => {
-    showToast(
-      'ファイルをドラッグ＆ドロップで追加してください（dialogプラグイン未導入）',
-      'info',
-    );
-  };
+  const handleImportClick = useCallback(async (audioOnly = false) => {
+    try {
+      const selected = await open({
+        multiple: true,
+        directory: false,
+        title: audioOnly ? '音声ファイルをインポート' : 'メディアファイルをインポート',
+        filters: audioOnly
+          ? [{ name: '音声', extensions: AUDIO_EXTENSIONS }]
+          : [
+              {
+                name: 'メディア (動画・画像・音声)',
+                extensions: [
+                  ...VIDEO_EXTENSIONS,
+                  ...IMAGE_EXTENSIONS,
+                  ...AUDIO_EXTENSIONS,
+                ],
+              },
+              { name: '動画', extensions: VIDEO_EXTENSIONS },
+              { name: '画像', extensions: IMAGE_EXTENSIONS },
+              { name: '音声', extensions: AUDIO_EXTENSIONS },
+            ],
+      });
+      if (!selected) return;
+      const paths = Array.isArray(selected) ? selected : [selected];
+      if (paths.length === 0) return;
+      await importMediaPaths(paths);
+    } catch (err) {
+      const detail =
+        typeof err === 'string'
+          ? err
+          : err instanceof Error
+            ? err.message
+            : String(err);
+      showToast(`ファイル選択ダイアログを開けませんでした: ${detail}`, 'error');
+    }
+  }, []);
 
   const countLabel =
     searchQuery.trim() && visibleAssets.length !== assets.length
@@ -1722,7 +1763,7 @@ export function MediaBin() {
                 className="mediabin-import-cta"
                 id="btn-media-import"
                 title="ファイルを追加 (ドラッグ＆ドロップ対応)"
-                onClick={handleImportClick}
+                onClick={() => void handleImportClick(false)}
                 disabled={importing}
               >
                 <PlusIcon size={14} />
@@ -1796,7 +1837,7 @@ export function MediaBin() {
                     type="button"
                     className="ghost-button"
                     id="btn-media-dropzone-import"
-                    onClick={handleImportClick}
+                    onClick={() => void handleImportClick(false)}
                     disabled={importing}
                     style={{ borderRadius: 'var(--radius-sm)' }}
                   >
@@ -1893,7 +1934,7 @@ export function MediaBin() {
               type="button"
               className="mediabin-import-cta"
               id="btn-rail-audio-import"
-              onClick={handleImportClick}
+              onClick={() => void handleImportClick(true)}
               disabled={importing}
             >
               <PlusIcon size={14} />

@@ -242,6 +242,7 @@ function tracksEqual(a: Track[], b: Track[]): boolean {
         ca.durationMs !== cb.durationMs ||
         ca.sourcePath !== cb.sourcePath ||
         ca.sourceInMs !== cb.sourceInMs ||
+        ca.sourceDurationMs !== cb.sourceDurationMs ||
         ca.muted !== cb.muted ||
         ca.volume !== cb.volume ||
         ca.pan !== cb.pan ||
@@ -738,6 +739,7 @@ export function addMediaAssetToTimeline(
     durationMs,
     sourcePath: asset.path,
     sourceInMs: 0,
+    sourceDurationMs: durationMs,
     ...(targetTrack.kind === 'video'
       ? {
           transform: { ...DEFAULT_TRANSFORM },
@@ -850,6 +852,7 @@ export function trimClip(
 
   const { clip, track } = location;
   const clipEnd = clip.startMs + clip.durationMs;
+  const rate = getSafePlaybackRate(clip.playbackRate);
   let updatedClip: Clip;
 
   if (edge === 'right') {
@@ -858,7 +861,13 @@ export function trimClip(
       Math.round(newEdgeMs) - clip.startMs,
     );
     if (nextDuration === clip.durationMs) return false;
-    updatedClip = { ...clip, durationMs: nextDuration };
+    updatedClip = {
+      ...clip,
+      durationMs: nextDuration,
+      ...(clip.sourcePath !== undefined
+        ? { sourceDurationMs: Math.max(1, Math.round(nextDuration * rate)) }
+        : {}),
+    };
   } else {
     let desiredStart = Math.round(
       Math.max(0, Math.min(newEdgeMs, clipEnd - MIN_CLIP_DURATION_MS)),
@@ -866,7 +875,7 @@ export function trimClip(
     let delta = desiredStart - clip.startMs;
 
     if (clip.sourcePath !== undefined && clip.sourceInMs !== undefined) {
-      const minDelta = -clip.sourceInMs;
+      const minDelta = -Math.floor(clip.sourceInMs / rate);
       if (delta < minDelta) {
         delta = minDelta;
         desiredStart = clip.startMs + delta;
@@ -874,12 +883,21 @@ export function trimClip(
     }
 
     if (desiredStart === clip.startMs) return false;
+    const nextDuration = clipEnd - desiredStart;
+    const deltaSource = Math.round(delta * rate);
+    const prevSourceDurationMs = getClipSourceDurationMs(clip);
     updatedClip = {
       ...clip,
       startMs: desiredStart,
-      durationMs: clipEnd - desiredStart,
-      sourceInMs:
-        clip.sourceInMs !== undefined ? clip.sourceInMs + delta : undefined,
+      durationMs: nextDuration,
+      ...(clip.sourceInMs !== undefined
+        ? { sourceInMs: Math.max(0, clip.sourceInMs + deltaSource) }
+        : {}),
+      ...(clip.sourcePath !== undefined
+        ? {
+            sourceDurationMs: Math.max(1, prevSourceDurationMs - deltaSource),
+          }
+        : {}),
     };
   }
 
@@ -924,12 +942,22 @@ export function splitClipAtPlayhead(
 
   recordHistoryIfUnbatched();
 
+  const rate = getSafePlaybackRate(clip.playbackRate);
   const leftDuration = splitMs - clip.startMs;
   const rightDuration = clipEnd - splitMs;
+  const leftSourceDuration = Math.max(1, Math.round(leftDuration * rate));
+  const totalSourceDuration = getClipSourceDurationMs(clip);
+  const rightSourceDuration = Math.max(
+    1,
+    totalSourceDuration - leftSourceDuration,
+  );
 
   const leftClip: Clip = {
     ...clip,
     durationMs: leftDuration,
+    ...(clip.sourcePath !== undefined
+      ? { sourceDurationMs: leftSourceDuration }
+      : {}),
   };
 
   const rightClip: Clip = {
@@ -937,7 +965,10 @@ export function splitClipAtPlayhead(
     id: createId('clip', nextClipSeq++),
     startMs: splitMs,
     durationMs: rightDuration,
-    sourceInMs: (clip.sourceInMs ?? 0) + leftDuration,
+    sourceInMs: (clip.sourceInMs ?? 0) + leftSourceDuration,
+    ...(clip.sourcePath !== undefined
+      ? { sourceDurationMs: rightSourceDuration }
+      : {}),
   };
 
   const nextTracks = state.tracks.map((t) => {
@@ -1060,6 +1091,18 @@ function getSafePlaybackRate(rate?: number): number {
     return DEFAULT_PLAYBACK_RATE;
   }
   return Math.min(MAX_PLAYBACK_RATE, Math.max(MIN_PLAYBACK_RATE, rate));
+}
+
+function getClipSourceDurationMs(clip: Clip): number {
+  if (
+    typeof clip.sourceDurationMs === 'number' &&
+    Number.isFinite(clip.sourceDurationMs) &&
+    clip.sourceDurationMs > 0
+  ) {
+    return Math.round(clip.sourceDurationMs);
+  }
+  const rate = getSafePlaybackRate(clip.playbackRate);
+  return Math.max(1, Math.round(clip.durationMs * rate));
 }
 
 export function computeSilenceCutPreview(
@@ -1233,6 +1276,9 @@ function subtractAndRippleClip(
       id: idx === 0 ? clip.id : createId('clip', nextClipSeq++),
       startMs: nextStartMs,
       durationMs: nextDurationMs,
+      ...(clip.sourcePath !== undefined
+        ? { sourceDurationMs: Math.max(1, Math.round(nextDurationMs * rate)) }
+        : {}),
       ...(clip.sourceInMs !== undefined
         ? { sourceInMs: clip.sourceInMs + Math.round(deltaFromStart * rate) }
         : {}),
@@ -1540,10 +1586,48 @@ export function updateClip(
         ? deriveTextClipName(patch.textContent)
         : clip.name;
 
+  const hasPlaybackRatePatch = patch.playbackRate !== undefined;
+  const prevRate = getSafePlaybackRate(clip.playbackRate);
+  const nextRate = hasPlaybackRatePatch
+    ? getSafePlaybackRate(patch.playbackRate)
+    : prevRate;
+
+  let nextDurationMs =
+    patch.durationMs !== undefined ? patch.durationMs : clip.durationMs;
+  let nextSourceDurationMs =
+    patch.sourceDurationMs !== undefined
+      ? patch.sourceDurationMs
+      : clip.sourceDurationMs;
+
+  if (hasPlaybackRatePatch && clip.sourcePath !== undefined) {
+    const baseSourceDurationMs = getClipSourceDurationMs(clip);
+    nextSourceDurationMs = baseSourceDurationMs;
+    if (patch.durationMs === undefined) {
+      nextDurationMs = Math.max(
+        MIN_CLIP_DURATION_MS,
+        Math.round(baseSourceDurationMs / nextRate),
+      );
+    }
+  } else if (
+    patch.durationMs !== undefined &&
+    patch.sourceDurationMs === undefined &&
+    clip.sourcePath !== undefined
+  ) {
+    nextSourceDurationMs = Math.max(
+      1,
+      Math.round(patch.durationMs * nextRate),
+    );
+  }
+
   const updatedClip: Clip = {
     ...clip,
     ...patch,
     name: nextName,
+    durationMs: nextDurationMs,
+    ...(hasPlaybackRatePatch ? { playbackRate: nextRate } : {}),
+    ...(nextSourceDurationMs !== undefined
+      ? { sourceDurationMs: nextSourceDurationMs }
+      : {}),
     ...(nextTransform !== undefined ? { transform: nextTransform } : {}),
     ...(nextTextStyle !== undefined ? { textStyle: nextTextStyle } : {}),
     ...(nextTextContent !== undefined ? { textContent: nextTextContent } : {}),
@@ -1553,6 +1637,7 @@ export function updateClip(
     updatedClip.name === clip.name &&
     updatedClip.startMs === clip.startMs &&
     updatedClip.durationMs === clip.durationMs &&
+    updatedClip.sourceDurationMs === clip.sourceDurationMs &&
     updatedClip.muted === clip.muted &&
     updatedClip.volume === clip.volume &&
     updatedClip.pan === clip.pan &&

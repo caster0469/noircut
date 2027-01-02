@@ -76,6 +76,7 @@ export interface Clip {
   durationMs: number;
   sourcePath?: string;
   sourceInMs?: number;
+  sourceDurationMs?: number;
   transform?: Transform;
   playbackRate?: number;
   textContent?: string;

@@ -182,6 +182,35 @@ function clampPlaybackRate(rate?: number): number {
   return Math.min(MAX_PLAYBACK_RATE, Math.max(MIN_PLAYBACK_RATE, rate));
 }
 
+function computeTargetSourceSec(
+  clip: Clip,
+  playheadMs: number,
+  playbackRate: number,
+  maxDurationSec?: number,
+): number {
+  const sourceStartMs = clip.sourceInMs ?? 0;
+  const elapsedMs = Math.max(0, playheadMs - clip.startMs);
+  const targetSec = Math.max(0, (elapsedMs * playbackRate + sourceStartMs) / 1000);
+  if (
+    typeof maxDurationSec === 'number' &&
+    Number.isFinite(maxDurationSec) &&
+    maxDurationSec > 0
+  ) {
+    return Math.min(targetSec, maxDurationSec);
+  }
+  return targetSec;
+}
+
+function applyVideoPlaybackRate(video: HTMLVideoElement, rate: number): void {
+  const safeRate = clampPlaybackRate(rate);
+  if (Math.abs(video.defaultPlaybackRate - safeRate) > 0.001) {
+    video.defaultPlaybackRate = safeRate;
+  }
+  if (Math.abs(video.playbackRate - safeRate) > 0.001) {
+    video.playbackRate = safeRate;
+  }
+}
+
 function computeFadeGain(clip: Clip, playheadMs: number): number {
   const elapsedSec = Math.max(0, (playheadMs - clip.startMs) / 1000);
   const remainingSec = Math.max(
@@ -567,9 +596,11 @@ export function PreviewMonitor({
 
   const targetSourceSec = useMemo(() => {
     if (!activeVisual || activeVisual.mediaKind !== 'video') return 0;
-    const inMs = activeVisual.clip.sourceInMs ?? 0;
-    const offsetMs = playheadMs - activeVisual.clip.startMs;
-    return Math.max(0, (inMs + offsetMs * activePlaybackRate) / 1000);
+    return computeTargetSourceSec(
+      activeVisual.clip,
+      playheadMs,
+      activePlaybackRate,
+    );
   }, [activeVisual, playheadMs, activePlaybackRate]);
 
   const safeFps = Number.isFinite(fps) && fps > 0 ? fps : 30;
@@ -628,7 +659,7 @@ export function PreviewMonitor({
     return () => cancelAnimationFrame(rafId);
   }, [isPlaying]);
 
-  // Keep <video> element playback state, volume, and currentTime synced.
+  // Keep <video> element playback state, volume, playbackRate, and currentTime synced.
   useEffect(() => {
     const video = videoRef.current;
     if (!video || !activeVisual || activeVisual.mediaKind !== 'video') {
@@ -641,23 +672,27 @@ export function PreviewMonitor({
     const fadeGain = computeFadeGain(activeVisual.clip, playheadMs);
     const effectiveVol = Number.isFinite(rawVol) ? rawVol * fadeGain : fadeGain;
     video.volume = Math.min(1, Math.max(0, effectiveVol));
-    if (Math.abs(video.playbackRate - activePlaybackRate) > 0.001) {
-      video.playbackRate = activePlaybackRate;
-    }
+    applyVideoPlaybackRate(video, activePlaybackRate);
 
-    const drift = Math.abs(video.currentTime - targetSourceSec);
+    const seekTargetSec = computeTargetSourceSec(
+      activeVisual.clip,
+      playheadMs,
+      activePlaybackRate,
+      video.duration,
+    );
+    const drift = Math.abs(video.currentTime - seekTargetSec);
     if (video.readyState >= 1) {
       if (isPlaying) {
         if (drift > 0.18 * Math.max(1, activePlaybackRate)) {
           try {
-            video.currentTime = targetSourceSec;
+            video.currentTime = seekTargetSec;
           } catch {
             // Ignore seek failure while decoder buffers.
           }
         }
       } else if (drift > 0.015) {
         try {
-          video.currentTime = targetSourceSec;
+          video.currentTime = seekTargetSec;
         } catch {
           // Ignore seek failure while decoder buffers.
         }
@@ -666,9 +701,14 @@ export function PreviewMonitor({
 
     if (isPlaying) {
       if (video.paused) {
-        video.play().catch(() => {
-          // Ignore autoplay/media-load rejections; rAF clock keeps advancing.
-        });
+        video
+          .play()
+          .then(() => {
+            applyVideoPlaybackRate(video, activePlaybackRate);
+          })
+          .catch(() => {
+            // Ignore autoplay/media-load rejections; rAF clock keeps advancing.
+          });
       }
     } else if (!video.paused) {
       video.pause();
@@ -692,22 +732,33 @@ export function PreviewMonitor({
             },
       );
     }
-    if (Math.abs(video.playbackRate - activePlaybackRate) > 0.001) {
-      video.playbackRate = activePlaybackRate;
-    }
-    if (Math.abs(video.currentTime - targetSourceSec) > 0.015) {
+    applyVideoPlaybackRate(video, activePlaybackRate);
+    const seekTargetSec = activeVisual
+      ? computeTargetSourceSec(
+          activeVisual.clip,
+          playheadMs,
+          activePlaybackRate,
+          video.duration,
+        )
+      : targetSourceSec;
+    if (Math.abs(video.currentTime - seekTargetSec) > 0.015) {
       try {
-        video.currentTime = targetSourceSec;
+        video.currentTime = seekTargetSec;
       } catch {
         // Ignore if seeking is not yet permitted.
       }
     }
     if (isPlaying) {
-      video.play().catch(() => {
-        // Ignore playback rejection.
-      });
+      video
+        .play()
+        .then(() => {
+          applyVideoPlaybackRate(video, activePlaybackRate);
+        })
+        .catch(() => {
+          // Ignore playback rejection.
+        });
     }
-  }, [activePlaybackRate, activeVisual, isPlaying, targetSourceSec]);
+  }, [activePlaybackRate, activeVisual, isPlaying, playheadMs, targetSourceSec]);
 
   const togglePlay = useCallback(() => {
     if (totalDurationRef.current <= 0) return;
@@ -1262,6 +1313,8 @@ export function PreviewMonitor({
                     draggable={false}
                     muted={muted || activeVisual.track.muted || Boolean(activeVisual.clip.muted)}
                     onLoadedMetadata={handleVideoLoadedMetadata}
+                    onCanPlay={(e) => applyVideoPlaybackRate(e.currentTarget, activePlaybackRate)}
+                    onPlay={(e) => applyVideoPlaybackRate(e.currentTarget, activePlaybackRate)}
                     onError={(e) => handleVideoError(activeVisual, e.currentTarget.error)}
                     style={{
                       width: '100%',
