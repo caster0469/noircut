@@ -698,6 +698,7 @@ export function Inspector() {
   const [activeTab, setActiveTab] = useState<InspectorTab>('video');
   const textBatchRef = useRef(false);
   const textColorBatchRef = useRef(false);
+  const isComposingRef = useRef(false);
   const [silenceThresholdDb, setSilenceThresholdDb] = useState(
     DEFAULT_SILENCE_THRESHOLD_DB,
   );
@@ -726,6 +727,9 @@ export function Inspector() {
     [tracks, selectedClipId],
   );
   const selectedSourcePath = selection?.clip.sourcePath;
+  const [draftText, setDraftText] = useState(
+    () => selection?.clip.textContent ?? '',
+  );
 
   // Ensure any open inspector batch commits when selection changes or component unmounts.
   useEffect(() => {
@@ -734,6 +738,13 @@ export function Inspector() {
       textColorBatchRef.current = false;
       commitHistoryBatch();
     };
+  }, [selectedClipId]);
+
+  // Only re-initialize draftText when the selected clip ID changes so IME composition is never overwritten by store sync.
+  useEffect(() => {
+    isComposingRef.current = false;
+    setDraftText(selection?.clip.textContent ?? '');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedClipId]);
 
   // Clear previous silence detection results whenever selected clip or source changes.
@@ -1022,7 +1033,7 @@ export function Inspector() {
                     id="inspector-text-content"
                     rows={3}
                     disabled={disabled}
-                    value={clip.textContent ?? ''}
+                    value={draftText}
                     placeholder="テロップを入力"
                     onFocus={() => {
                       if (!disabled) {
@@ -1033,13 +1044,30 @@ export function Inspector() {
                         }
                       }
                     }}
+                    onCompositionStart={() => {
+                      isComposingRef.current = true;
+                    }}
                     onChange={(e) => {
+                      const nextText = e.target.value;
+                      setDraftText(nextText);
+                      if (!isComposingRef.current) {
+                        if (!disabled) {
+                          ensurePlayheadInsideClip(clip.id, clip);
+                        }
+                        updateClip(clip.id, { textContent: nextText });
+                      }
+                    }}
+                    onCompositionEnd={(e) => {
+                      isComposingRef.current = false;
+                      const nextText = e.currentTarget.value;
+                      setDraftText(nextText);
                       if (!disabled) {
                         ensurePlayheadInsideClip(clip.id, clip);
                       }
-                      updateClip(clip.id, { textContent: e.target.value });
+                      updateClip(clip.id, { textContent: nextText });
                     }}
                     onBlur={() => {
+                      isComposingRef.current = false;
                       if (textBatchRef.current) {
                         textBatchRef.current = false;
                         commitHistoryBatch();
